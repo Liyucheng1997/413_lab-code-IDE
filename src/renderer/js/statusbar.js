@@ -8,6 +8,7 @@ import { lspStatus } from './lsp-client.js';
 import { runCommand } from './commands.js';
 import { openPicker, gotoLine } from './palette.js';
 import { gitBusy, syncTitle } from './git-view.js';
+import { ENCODINGS, encodingLabel } from './encodings.js';
 
 let left;
 let right;
@@ -20,8 +21,6 @@ function item(container, key, { title, onClick } = {}) {
   items[key] = el;
   return el;
 }
-
-const ENCODING_LABEL = { utf8: 'UTF-8', utf8bom: 'UTF-8 with BOM', utf16le: 'UTF-16 LE', utf16be: 'UTF-16 BE' };
 
 function updateEditorItems() {
   const ed = editors.activeEditor();
@@ -36,7 +35,7 @@ function updateEditorItems() {
   items.pos.textContent = `行 ${pos.lineNumber}，列 ${pos.column}${selChars ? `（已选择 ${selChars}）` : ''}${sels.length > 1 ? ` · ${sels.length} 个光标` : ''}`;
   const o = model.getOptions();
   items.indent.textContent = o.insertSpaces ? `空格: ${o.tabSize}` : `制表符长度: ${o.tabSize}`;
-  items.encoding.textContent = ENCODING_LABEL[(doc && doc.encoding) || 'utf8'];
+  items.encoding.textContent = encodingLabel((doc && doc.encoding) || 'utf8');
   items.eol.textContent = model.getEOL() === '\r\n' ? 'CRLF' : 'LF';
   const langId = model.getLanguageId();
   const lang = ctx.monaco.languages.getLanguages().find((l) => l.id === langId);
@@ -77,13 +76,29 @@ function indentMenu(e) {
       ...[2, 4, 8].map((n) => ({ label: String(n), checked: o.tabSize === n, action: () => set({ tabSize: n }) })),
       { type: 'sep' },
       { label: '从内容检测缩进', action: () => (model.detectIndentation(o.insertSpaces, o.tabSize), updateEditorItems()) },
-      { label: '将缩进转换为空格', action: () => editors.activeEditor().trigger('lumen', 'editor.action.indentationToSpaces', null) },
-      { label: '将缩进转换为制表符', action: () => editors.activeEditor().trigger('lumen', 'editor.action.indentationToTabs', null) },
+      { label: '将缩进转换为空格', action: () => editors.activeEditor().trigger('turing', 'editor.action.indentationToSpaces', null) },
+      { label: '将缩进转换为制表符', action: () => editors.activeEditor().trigger('turing', 'editor.action.indentationToTabs', null) },
     ],
     r.left,
     r.top - 4,
     { above: true },
   );
+}
+
+export function encodingMenu() {
+  const doc = editors.activeDoc();
+  if (!doc) return;
+  const pick = (placeholder, run) =>
+    openPicker({ placeholder, items: ENCODINGS.map(([id, label]) => ({ label, desc: id === doc.encoding ? '当前编码' : '', action: () => run(doc, id) })) });
+  const save = () => pick('选择保存用的编码', editors.saveWithEncoding);
+  if (doc.untitled) return save();
+  openPicker({
+    placeholder: `当前编码：${encodingLabel(doc.encoding)}`,
+    items: [
+      { label: '通过编码重新打开', desc: '文字显示成乱码时，换一种编码读取', action: () => pick('选择读取用的编码', editors.reopenWithEncoding) },
+      { label: '通过编码保存', desc: '把文件转换成另一种编码', action: save },
+    ],
+  });
 }
 
 function toggleEol() {
@@ -113,7 +128,7 @@ export function initStatusbar() {
   item(left, 'debug', { title: '运行和调试', onClick: () => bus.emit('view:show', 'run') }).hidden = true;
   item(right, 'pos', { title: '转到行 (Ctrl+G)', onClick: gotoLine });
   item(right, 'indent', { title: '选择缩进', onClick: indentMenu });
-  item(right, 'encoding', { title: '文件编码' });
+  item(right, 'encoding', { title: '选择文件编码', onClick: encodingMenu });
   item(right, 'eol', { title: '切换行尾序列', onClick: toggleEol });
   item(right, 'lang', { title: '选择语言模式', onClick: pickLanguage });
   item(right, 'update', { onClick: () => items.update.dataset.cmd && runCommand(items.update.dataset.cmd) }).hidden = true;
@@ -126,6 +141,7 @@ export function initStatusbar() {
 
   bus.on('editor:cursor', updateEditorItems);
   bus.on('editor:active', updateEditorItems);
+  bus.on('editor:encoding', updateEditorItems);
   bus.on('lsp:changed', updateEditorItems);
   bus.on('problems:counts', (c) => {
     items.problems.innerHTML = `${icon('error')}<span>${c.errors}</span>${icon('warning')}<span>${c.warnings}</span>`;
@@ -140,11 +156,11 @@ export function initStatusbar() {
     el.classList.toggle('sb-accent', s.state !== 'downloading');
     if (s.state === 'downloading') {
       el.innerHTML = `${icon('download')}<span>${s.percent || 0}%</span>`;
-      el.title = `正在下载 Lumen IDE ${s.version}`;
+      el.title = `正在下载图灵IDE ${s.version}`;
       el.dataset.cmd = '';
     } else if (s.state === 'downloaded') {
       el.innerHTML = `${icon('refresh')}<span>重启以更新</span>`;
-      el.title = `Lumen IDE ${s.version} 已下载，点击重启完成更新`;
+      el.title = `图灵IDE ${s.version} 已下载，点击重启完成更新`;
       el.dataset.cmd = 'update.restart';
     } else if (s.state === 'available') {
       el.innerHTML = `${icon('download')}<span>新版本 ${escapeHtml(s.version)}</span>`;

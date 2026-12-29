@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 16–24px 用：铺满画布、图形对齐像素，任务栏和标题栏里不发虚 -->
+  <rect width="16" height="16" rx="3.6" fill="#1d1d1f"/>
+  <rect x="2" y="4" width="3" height="3" rx=".6" fill="#fff"/>
+  <rect x="11" y="4" width="3" height="3" rx=".6" fill="#fff"/>
+  <rect x="6" y="4" width="4" height="9" rx=".8" fill="#0a84ff"/>
+</svg>

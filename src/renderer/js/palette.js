@@ -138,7 +138,7 @@ async function quickProvider(q, state) {
     const ed = editors.activeEditor();
     if (ed) {
       ed.focus();
-      ed.trigger('lumen', 'editor.action.quickOutline', null);
+      ed.trigger('turing', 'editor.action.quickOutline', null);
     }
     return [];
   }

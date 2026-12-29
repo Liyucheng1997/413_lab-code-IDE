@@ -3,53 +3,38 @@ const { execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { shell, net } = require('electron');
+const codec = require('../lib/text-codec');
+const { parseStatus } = require('../lib/git-parse');
+const settings = require('./settings');
 
-function git(cwd, args, { allowFail = false, maxBuffer = 64 * 1024 * 1024 } = {}) {
+// LC_ALL：固定输出英文，下面的解析和界面里的错误提示都按英文匹配
+// GIT_TERMINAL_PROMPT：没有终端可以输入密码，直接报错而不是一直等待
+const GIT_ENV = { LC_ALL: 'C.UTF-8', LANGUAGE: 'en', GIT_TERMINAL_PROMPT: '0' };
+
+// opts: { allowFail, input（写到标准输入）, raw（stdout 返回 Buffer）, env }
+function git(cwd, args, { allowFail = false, input, raw = false, env, maxBuffer = 64 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
-    execFile('git', ['-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args], { cwd, maxBuffer, windowsHide: true, encoding: 'utf8'}, (err, stdout, stderr) => {
-      if (err && !allowFail) {
-        const msg = (stderr || err.message || '').trim();
-        return reject(new Error(msg || 'git 命令失败'));
-      }
-      resolve({ stdout, stderr, code: err ? err.code : 0 });
+    const child = execFile('git', ['-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args], { cwd, maxBuffer, windowsHide: true, encoding: 'buffer', env: { ...process.env, ...GIT_ENV, ...env } }, (err, out, errOut) => {
+      const stderr = errOut.toString('utf8');
+      if (err && !allowFail) return reject(new Error((stderr || err.message || '').trim() || 'git 命令失败'));
+      resolve({ stdout: raw ? out : out.toString('utf8'), stderr, code: err ? err.code : 0 });
     });
+    child.stdin.on('error', () => {}); // git 提前退出时忽略管道错误
+    child.stdin.end(input);
   });
 }
 
+// 路径从标准输入传：几千个文件也不会超出命令行长度上限；文件名里的 [ ] * 不当通配符
+const withPaths = (root, args, paths) => git(root, ['--literal-pathspecs', ...args, '--pathspec-from-file=-', '--pathspec-file-nul'], { input: paths.join('\0') });
+
 async function status(root) {
   const probe = await git(root, ['rev-parse', '--show-toplevel'], { allowFail: true });
-  if (probe.code !== 0) return { isRepo: false };
+  if (probe.code !== 0) return { isRepo: false, ...(probe.code === 'ENOENT' ? { error: '没有找到 git，请先安装 Git 并加入 PATH' } : {}) };
   const top = probe.stdout.trim();
-  const { stdout } = await git(root, ['status', '--porcelain=v1', '-b', '--untracked-files=all']);
-  const lines = stdout.split(/\r?\n/).filter(Boolean);
-  let branch = '';
-  let ahead = 0;
-  let behind = 0;
-  let upstream = '';
-  const files = [];
-  for (const line of lines) {
-    if (line.startsWith('## ')) {
-      const head = line.slice(3);
-      const m = head.match(/^(?:No commits yet on |Initial commit on )?([^.\s]+)(?:\.\.\.(\S+))?(?: \[(.*)\])?/);
-      if (m) {
-        branch = m[1];
-        upstream = m[2] || '';
-        const info = m[3] || '';
-        ahead = +(info.match(/ahead (\d+)/) || [0, 0])[1];
-        behind = +(info.match(/behind (\d+)/) || [0, 0])[1];
-      }
-      if (head.startsWith('HEAD (no branch)')) branch = 'HEAD（分离）';
-      continue;
-    }
-    const x = line[0];
-    const y = line[1];
-    let rel = line.slice(3);
-    let from = null;
-    if (rel.includes(' -> ')) [from, rel] = rel.split(' -> ');
-    rel = rel.replace(/^"|"$/g, '');
-    files.push({ path: path.join(top, rel), rel, from, index: x, worktree: y });
-  }
-  return { isRepo: true, top, branch, upstream, ahead, behind, files };
+  // 后台刷新状态时不拿索引锁，避免和用户在终端里运行的 git 命令冲突
+  const { stdout } = await git(root, ['status', '--porcelain=v1', '-b', '-z', '--untracked-files=all'], { env: { GIT_OPTIONAL_LOCKS: '0' } });
+  const r = parseStatus(stdout);
+  return { isRepo: true, top, ...r, files: r.files.map((f) => ({ ...f, path: path.join(top, f.rel) })) };
 }
 
 async function hasHead(root) {
@@ -57,18 +42,18 @@ async function hasHead(root) {
 }
 
 async function stage(root, paths) {
-  await git(root, ['add', '-A', '--', ...paths]);
+  await withPaths(root, ['add', '-A'], paths);
 }
 
 async function unstage(root, paths) {
-  if (await hasHead(root)) await git(root, ['reset', '-q', 'HEAD', '--', ...paths]);
-  else await git(root, ['rm', '--cached', '-r', '-q', '--', ...paths]);
+  if (await hasHead(root)) await withPaths(root, ['reset', '-q', 'HEAD'], paths);
+  else await withPaths(root, ['rm', '--cached', '-r', '-q'], paths);
 }
 
 async function discard(root, files) {
   // files: [{path, untracked}]
   const tracked = files.filter((f) => !f.untracked).map((f) => f.path);
-  if (tracked.length) await git(root, ['checkout', '--', ...tracked]);
+  if (tracked.length) await withPaths(root, ['checkout'], tracked);
   for (const f of files.filter((f) => f.untracked)) await shell.trashItem(f.path);
 }
 
@@ -84,8 +69,13 @@ async function show(root, file, ref = 'HEAD') {
   const top = (await git(root, ['rev-parse', '--show-toplevel'])).stdout.trim();
   const rel = path.relative(top, file).replace(/\\/g, '/');
   const spec = ref === ':0' ? `:${rel}` : `${ref}:${rel}`;
-  const r = await git(root, ['show', spec], { allowFail: true });
-  return r.code === 0 ? r.stdout : '';
+  return showText(root, spec);
+}
+
+// 读取某个版本的文件内容，按文件自己的编码解码（GBK 文件的差异对比也能正常显示）
+async function showText(root, spec) {
+  const r = await git(root, ['show', spec], { allowFail: true, raw: true });
+  return r.code === 0 ? codec.decode(r.stdout, settings.get().fallbackEncoding).text : '';
 }
 
 async function log(root, n = 100) {
@@ -244,8 +234,7 @@ async function commitDetail(root, ref) {
 
 // 某个提交中文件改动前后的内容，用于差异对比
 async function fileAtCommit(root, ref, rel, from) {
-  const read = (spec) => git(root, ['show', spec], { allowFail: true }).then((r) => (r.code === 0 ? r.stdout : ''));
-  const [before, after] = await Promise.all([read(`${ref}^:${from || rel}`), read(`${ref}:${rel}`)]);
+  const [before, after] = await Promise.all([showText(root, `${ref}^:${from || rel}`), showText(root, `${ref}:${rel}`)]);
   return { before, after };
 }
 
@@ -272,7 +261,7 @@ async function clone(url, parent) {
   const m = url.trim().match(/([^/:\\]+?)(?:\.git)?\/?$/);
   const dir = path.join(parent, m ? m[1] : 'repo');
   if (fs.existsSync(dir)) throw new Error(`目标文件夹已存在：${dir}`);
-  await git(parent, ['clone', url.trim(), dir]);
+  await git(parent, ['clone', '--', url.trim(), dir]);
   return dir;
 }
 
@@ -295,7 +284,7 @@ async function githubToken() {
 
 async function ghApi(pathname) {
   const token = await githubToken();
-  const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Lumen-IDE' };
+  const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Turing-IDE' };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await net.fetch(`https://api.github.com${pathname}`, { headers });
   if (res.status === 404) return null;

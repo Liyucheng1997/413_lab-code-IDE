@@ -4,21 +4,18 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const settings = require('./settings');
+const log = require('./logger');
+const { emitter } = require('../lib/ipc');
 
 let pty = null;
 try {
   pty = require('@lydell/node-pty');
 } catch (err) {
-  console.warn('node-pty 不可用，终端将使用管道模式：', err.message);
+  log.warn('node-pty 不可用，终端将使用管道模式：', err.message);
 }
 
-let send = () => {};
-const terms = new Map();
+const terms = new Map(); // id → { kind, proc, owner: 窗口 id }
 let nextId = 1;
-
-function setSender(fn) {
-  send = fn;
-}
 
 function which(cmd) {
   const dirs = (process.env.PATH || '').split(path.delimiter);
@@ -42,11 +39,13 @@ function defaultShell() {
   return { file: process.env.SHELL || '/bin/bash', args: ['-l'] };
 }
 
-function create({ cwd, cols = 80, rows = 24, shell: shellOverride } = {}) {
+function create(sender, { cwd, cols = 80, rows = 24, shell: shellOverride } = {}) {
+  const send = emitter(sender);
+  const owner = sender.id;
   const id = nextId++;
   const sh = shellOverride ? { file: shellOverride, args: [] } : defaultShell();
   const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-  const env = { ...process.env, TERM_PROGRAM: 'LumenIDE', COLORTERM: 'truecolor' };
+  const env = { ...process.env, TERM_PROGRAM: 'TuringIDE', COLORTERM: 'truecolor' };
   delete env.ELECTRON_RUN_AS_NODE;
 
   if (pty) {
@@ -57,10 +56,10 @@ function create({ cwd, cols = 80, rows = 24, shell: shellOverride } = {}) {
         terms.delete(id);
         send('term:exit', { id, code: exitCode });
       });
-      terms.set(id, { kind: 'pty', proc: p });
+      terms.set(id, { kind: 'pty', proc: p, owner });
       return { id, shell: path.basename(sh.file), pty: true };
     } catch (err) {
-      console.warn('pty spawn 失败，改用管道：', err.message);
+      log.warn('pty spawn 失败，改用管道：', err.message);
     }
   }
 
@@ -72,7 +71,7 @@ function create({ cwd, cols = 80, rows = 24, shell: shellOverride } = {}) {
     terms.delete(id);
     send('term:exit', { id, code });
   });
-  terms.set(id, { kind: 'pipe', proc, line: '' });
+  terms.set(id, { kind: 'pipe', proc, line: '', owner, send });
   return { id, shell: path.basename(sh.file), pty: false };
 }
 
@@ -83,19 +82,19 @@ function write(id, data) {
   // 管道模式没有行编辑，这里做最基本的回显与退格
   for (const ch of data) {
     if (ch === '\r') {
-      send('term:data', { id, data: '\r\n' });
+      t.send('term:data', { id, data: '\r\n' });
       t.proc.stdin.write(t.line + '\n');
       t.line = '';
     } else if (ch === '\x7f') {
       if (t.line) {
         t.line = t.line.slice(0, -1);
-        send('term:data', { id, data: '\b \b' });
+        t.send('term:data', { id, data: '\b \b' });
       }
     } else if (ch === '\x03') {
       t.proc.kill('SIGINT');
     } else {
       t.line += ch;
-      send('term:data', { id, data: ch });
+      t.send('term:data', { id, data: ch });
     }
   }
 }
@@ -118,15 +117,15 @@ function kill(id) {
   terms.delete(id);
 }
 
-function disposeAll() {
-  for (const id of [...terms.keys()]) kill(id);
+function disposeFor(senderId) {
+  for (const [id, t] of [...terms]) if (t.owner === senderId) kill(id);
 }
 
 function register(ipc) {
-  ipc.handle('term:create', (_e, opts) => create(opts));
+  ipc.handle('term:create', (e, opts) => create(e.sender, opts));
   ipc.on('term:write', (_e, id, data) => write(id, data));
   ipc.on('term:resize', (_e, id, cols, rows) => resize(id, cols, rows));
   ipc.handle('term:kill', (_e, id) => kill(id));
 }
 
-module.exports = { register, setSender, disposeAll, which };
+module.exports = { register, disposeFor, which };

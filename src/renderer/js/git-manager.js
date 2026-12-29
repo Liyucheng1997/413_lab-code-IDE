@@ -684,7 +684,10 @@ function tags(body) {
   const bar = h('<div class="gm-btns" style="margin-bottom:12px"></div>');
   bar.appendChild(btn('新建标签', () => newTagDialog(), { cls: 'btn btn-sm btn-primary', ic: 'plus' }));
   if (r) {
-    bar.appendChild(btn('推送全部标签', () => gitOp('推送标签', ['push', r.name, '--tags']).then(() => (remoteTags = null) || loadRemoteTags()), { ic: 'upload' }));
+    bar.appendChild(btn('推送全部标签', () => gitOp('推送标签', ['push', r.name, '--tags']).then(() => {
+      remoteTags = null;
+      return loadRemoteTags();
+    }), { ic: 'upload' }));
     bar.appendChild(btn('获取远程标签', () => fetchNow().then(() => loadRemoteTags()), { ic: 'download' }));
   }
   body.appendChild(bar);

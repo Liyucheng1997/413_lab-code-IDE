@@ -1,7 +1,7 @@
-// 输出面板：按通道（LSP / Git / 运行 / Lumen）记录日志。
+// 输出面板：按通道（LSP / Git / 运行 / 图灵IDE）记录日志。
 import { bus, escapeHtml } from './util.js';
 
-const channels = new Map([['Lumen', []], ['LSP', []], ['Git', []]]);
+const channels = new Map([['图灵IDE', []], ['LSP', []], ['Git', []]]);
 let current = 'LSP';
 let el = null;
 const MAX = 3000;

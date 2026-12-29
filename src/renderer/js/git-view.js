@@ -235,13 +235,14 @@ async function doCommit(ta, opts = {}) {
     ta.focus();
     return;
   }
+  // 先保存再暂存，否则编辑器里还没保存的修改不会进入这次提交
+  if (!(await editors.saveAll())) return;
   const staged = status.files.filter((f) => f.index !== ' ' && f.index !== '?');
   if (!staged.length && !opts.all && !opts.amend) {
     const r = await confirm({ title: '没有暂存的更改', message: '要暂存所有更改并直接提交吗？', buttons: ['全部暂存并提交', '取消'] });
     if (r !== 0) return;
     await window.ide.git.stage(ctx.root, ['.']);
   }
-  await editors.saveAll();
   await wrap(async () => {
     const out = await window.ide.git.commit(ctx.root, msg, opts);
     ta.value = '';
@@ -311,7 +312,7 @@ export const pushNow = () => status && status.isRepo && gitOp('推送', status.u
 export async function syncNow() {
   if (!status || !status.isRepo) return;
   if (status.files.some((f) => f.index === 'U' || f.worktree === 'U')) return toast('还有未解决的冲突，请先处理', 'error');
-  await editors.saveAll();
+  if (!(await editors.saveAll())) return;
   return gitOp('同步', () => window.ide.git.sync(ctx.root, { rebase: !!ctx.settings.gitSyncRebase }), { okMsg: '同步完成' });
 }
 

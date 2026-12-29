@@ -6,7 +6,7 @@ import { toast, confirm } from './ui.js';
 import * as editors from './editors.js';
 
 let view;
-let els = {};
+const els = {};
 const opts = { matchCase: false, wholeWord: false, isRegex: false };
 let lastResult = null;
 const collapsed = new Set();
@@ -33,7 +33,7 @@ async function runSearch() {
   els.summary.innerHTML = '<span class="spinner" style="width:12px;height:12px;border-width:2px;display:inline-block;vertical-align:-2px"></span> 搜索中…';
   // 先保存未落盘的修改？不保存，只搜索磁盘内容；但提示
   const res = await window.ide.search.find(ctx.root, o);
-  if (my !== seq) return;
+  if (my !== seq || res.cancelled) return;
   if (res.error) {
     els.summary.textContent = res.error;
     els.results.innerHTML = '';
@@ -100,10 +100,11 @@ async function replaceIn(files) {
   const targets = files || lastResult.results.map((r) => r.file);
   for (const f of targets) {
     const d = editors.getDoc(f);
-    if (d && d.isDirty()) await editors.saveDoc(d);
+    if (d && d.isDirty() && !(await editors.saveDoc(d))) return;
   }
   const r = await window.ide.search.replace(ctx.root, currentOptions(), els.replace.value, files);
   toast(`已替换 ${r.count} 处`, 'success');
+  if (r.failed.length) toast(`${r.failed.length} 个文件替换失败：${path.basename(r.failed[0].file)}（${r.failed[0].message}）`, 'error', 6000);
   await editors.onExternalChange(r.files);
   runSearch();
 }

@@ -17,7 +17,7 @@ export function loadMonaco() {
 }
 
 function defineThemes(monaco) {
-  monaco.editor.defineTheme('lumen-light', {
+  monaco.editor.defineTheme('turing-light', {
     base: 'vs',
     inherit: true,
     rules: [
@@ -87,7 +87,7 @@ function defineThemes(monaco) {
     },
   });
 
-  monaco.editor.defineTheme('lumen-dark', {
+  monaco.editor.defineTheme('turing-dark', {
     base: 'vs-dark',
     inherit: true,
     rules: [

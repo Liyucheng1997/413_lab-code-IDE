@@ -616,9 +616,9 @@ function fixProblems() {
 function attachEditorActions(editor) {
   const add = (id, label, run, order, key) =>
     editor.addAction({ id, label, contextMenuGroupId: '0_ai', contextMenuOrder: order, keybindings: key, run });
-  add('lumen.ai.edit', 'AI：修改代码…', editSelection, 1);
-  add('lumen.ai.explain', 'AI：解释代码', explainSelection, 2);
-  add('lumen.ai.fix', 'AI：修复问题', fixProblems, 3);
+  add('turing.ai.edit', 'AI：修改代码…', editSelection, 1);
+  add('turing.ai.explain', 'AI：解释代码', explainSelection, 2);
+  add('turing.ai.fix', 'AI：修复问题', fixProblems, 3);
 }
 
 // ---------------- 初始化 ----------------

@@ -2,13 +2,14 @@
 // 便携版无法自我替换，只检查新版本并提示去下载页。
 const { app, net } = require('electron');
 const settings = require('./settings');
+const log = require('./logger');
 
-const REPO = 'Liyucheng1997/lumen-ide';
+const REPO = 'Liyucheng1997/413_lab-code-IDE';
 const FIRST_CHECK_DELAY = 15 * 1000;
 const CHECK_INTERVAL = 4 * 60 * 60 * 1000;
 
 let send = () => {};
-let beforeInstall = () => {};
+let beforeInstall = async () => true; // 让所有窗口确认未保存的文件；返回 false 表示用户取消了
 let updater = null;
 let status = { state: 'idle' };
 let manual = false; // 本次检查是用户手动发起的：要把“已是最新”和错误也告诉界面
@@ -27,9 +28,9 @@ function getUpdater() {
   ({ autoUpdater: updater } = require('electron-updater'));
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;
-  updater.logger = null;
-  // 测试用：LUMEN_UPDATE_URL 指向一个放着 latest.yml 的目录，代替 GitHub Releases
-  if (process.env.LUMEN_UPDATE_URL) updater.setFeedURL({ provider: 'generic', url: process.env.LUMEN_UPDATE_URL });
+  updater.logger = { info() {}, debug() {}, warn: (m) => log.warn('[更新]', m), error: (m) => log.error('[更新]', m) };
+  // 测试用：TURING_UPDATE_URL 指向一个放着 latest.yml 的目录，代替 GitHub Releases
+  if (process.env.TURING_UPDATE_URL) updater.setFeedURL({ provider: 'generic', url: process.env.TURING_UPDATE_URL });
   updater.on('checking-for-update', () => setStatus({ state: 'checking' }));
   updater.on('update-not-available', () => setStatus({ state: 'none' }));
   updater.on('update-available', (info) => setStatus({ state: 'downloading', version: info.version, percent: 0 }));
@@ -91,9 +92,9 @@ async function check(isManual = false) {
   return checking;
 }
 
-function install() {
+async function install(sender) {
   if (status.state !== 'downloaded') return false;
-  beforeInstall();
+  if (!(await beforeInstall(sender))) return false;
   // 静默安装（沿用原安装位置），装完自动重新打开
   setImmediate(() => getUpdater().quitAndInstall(true, true));
   return true;
@@ -113,7 +114,7 @@ function register(ipcMain) {
   ipcMain.handle('update:check', async () => {
     await check(true);
   });
-  ipcMain.handle('update:install', () => install());
+  ipcMain.handle('update:install', (e) => install(e.sender));
 }
 
 module.exports = { init, register };

@@ -13,7 +13,7 @@ import { newTerminal, killTerminal, clearTerminal, focusTerminal, terminalAction
 import { outputActions } from './output.js';
 import { runFile, stopRun } from './run-view.js';
 import { openSettings } from './settings-view.js';
-import { pickLanguage } from './statusbar.js';
+import { pickLanguage, encodingMenu } from './statusbar.js';
 import * as lsp from './lsp-client.js';
 import { nextProblem } from './problems.js';
 
@@ -184,11 +184,13 @@ function menus() {
   return [
     ['文件', [
       cmdItem('file.new'),
+      cmdItem('window.new'),
       cmdItem('explorer.newFile'),
       cmdItem('explorer.newFolder'),
       { type: 'sep' },
       cmdItem('file.open'),
       cmdItem('workbench.openFolder'),
+      cmdItem('window.openFolder'),
       { label: '打开最近的文件夹', submenu: recentItems },
       cmdItem('git.clone'),
       { type: 'sep' },
@@ -325,7 +327,7 @@ function menus() {
       cmdItem('git.publish'),
       cmdItem('git.clone'),
     ]],
-    ['帮助', [cmdItem('help.welcome'), cmdItem('help.keys'), { type: 'sep' }, cmdItem('update.check'), { type: 'sep' }, cmdItem('help.devtools'), cmdItem('app.reload'), { type: 'sep' }, cmdItem('help.about')]],
+    ['帮助', [cmdItem('help.welcome'), cmdItem('help.keys'), { type: 'sep' }, cmdItem('update.check'), { type: 'sep' }, cmdItem('help.logs'), cmdItem('help.devtools'), cmdItem('app.reload'), { type: 'sep' }, cmdItem('help.about')]],
   ];
 }
 
@@ -362,8 +364,8 @@ function setupMenubar() {
 
 function renderWelcome(container) {
   const el = h(`<div class="welcome">
-    <h1>Lumen IDE</h1>
-    <p class="sub">轻快的多语言代码编辑器：智能补全、跳转定义、集成终端、Git、全局搜索，一应俱全。</p>
+    <div class="welcome-brand"><div class="logo-mark logo-lg">${icon('logo')}</div><div><h1>图灵IDE</h1>
+    <p class="sub">写代码、运行、调试、Git 和 AI 助手，都在一个窗口里。</p></div></div>
     <div class="welcome-grid">
       <div><h2>开始</h2><div class="welcome-actions">
         <button class="welcome-action" data-c="file.new">${icon('newFile')}新建文件<kbd>${keyLabel('Ctrl+N')}</kbd></button>
@@ -376,7 +378,7 @@ function renderWelcome(container) {
     </div>
     <div class="welcome-tips">
       <div class="tip"><b>智能补全</b>JS / TS / HTML / CSS / JSON 内置语言服务；Python 自带 Pyright；C/C++、Go、Rust、Java 等检测到本机语言服务器后自动启用。</div>
-      <div class="tip"><b>一键运行</b>按 F5 在集成终端里运行当前文件，支持 20 多种语言，也可以在设置里自定义命令。</div>
+      <div class="tip"><b>运行与调试</b>Ctrl+F5 运行当前文件，支持 20 多种语言；F5 断点调试 Python、JavaScript 和 C/C++。</div>
       <div class="tip"><b>键盘优先</b>Ctrl+P 打开文件，Ctrl+Shift+P 运行命令，Ctrl+\` 打开终端，Ctrl+\\ 拆分编辑器。</div>
     </div>
   </div>`);
@@ -398,8 +400,8 @@ function updateTitle() {
   const t = editors.activeTab();
   const name = ctx.root ? path.basename(ctx.root) : null;
   const file = t && t.path ? (t.title || path.basename(t.path.replace('untitled:', ''))) : null;
-  document.getElementById('command-center-label').textContent = name || 'Lumen IDE';
-  document.title = [file, name, 'Lumen IDE'].filter(Boolean).join(' — ');
+  document.getElementById('command-center-label').textContent = name || '图灵IDE';
+  document.title = [file, name, '图灵IDE'].filter(Boolean).join(' — ');
 }
 
 export async function openFolder(p) {
@@ -415,6 +417,8 @@ export async function openFolder(p) {
   }
   if (ctx.root && path.same(ctx.root, p)) return;
   if (!(await confirmDirty())) return;
+  // 这个文件夹已经在另一个窗口里打开：主进程会切到那个窗口
+  if (!(await window.ide.window.setRoot(p))) return;
   if (ctx.root) lsp.resetForWorkspace();
   editors.resetForWorkspace();
   ctx.root = p;
@@ -426,6 +430,7 @@ export async function openFolder(p) {
   const st = await window.ide.state.get();
   const restored = await editors.restoreTabs(st['tabs:' + p]);
   if (!restored) editors.showWelcome();
+  await editors.restoreBackups();
   updateTitle();
   showView('explorer');
   setTimeout(preloadScripts, 1500);
@@ -438,6 +443,7 @@ async function closeFolder() {
   lsp.resetForWorkspace();
   editors.resetForWorkspace();
   ctx.root = null;
+  window.ide.window.setRoot(null);
   saveState({ lastRoot: null });
   await explorer.setRoot(null);
   refreshGit();
@@ -460,7 +466,7 @@ async function preloadScripts() {
 // 关闭窗口或重启安装更新之前：处理未保存的文件并保存会话状态
 export async function prepareClose() {
   if (!(await confirmDirty())) return false;
-  flushState();
+  await flushState();
   return true;
 }
 
@@ -472,7 +478,9 @@ async function confirmDirty() {
     for (const d of dirty) if (!(await editors.saveDoc(d))) return false;
     return true;
   }
-  return r === 1;
+  if (r !== 1) return false;
+  dirty.forEach((d) => d.backup.dispose()); // 明确选择了不保存，下次不要再恢复出来
+  return true;
 }
 
 async function openFiles() {
@@ -517,7 +525,7 @@ async function runTask() {
 
 function about() {
   const m = modal({
-    title: '关于 Lumen IDE',
+    title: '关于图灵IDE',
     body: `<div class="modal-body"><div class="modal-msg">版本 ${escapeHtml(ctx.info.version)}\nElectron ${escapeHtml(ctx.info.electron)}\n编辑器内核：Monaco Editor\n终端：xterm.js + node-pty\nPython 语言服务：Pyright\n\n设置文件：${escapeHtml(ctx.info.settingsPath)}</div></div>`,
     footer: '<div class="modal-footer"><button class="btn" data-a="update">检查更新</button><button class="btn btn-primary" data-a="ok">好</button></div>',
   });
@@ -547,6 +555,11 @@ function registerAll() {
   C('file.new', '新建文件', '文件', 'Ctrl+N', () => editors.newFile());
   C('explorer.newFile', '在资源管理器中新建文件…', '文件', null, () => explorer.newFileHere());
   C('explorer.newFolder', '新建文件夹…', '文件', null, () => explorer.newFolderHere());
+  C('window.new', '新建窗口', '文件', 'Ctrl+Shift+N', () => window.ide.window.open(''));
+  C('window.openFolder', '在新窗口中打开文件夹…', '文件', null, async () => {
+    const p = await window.ide.dialog.openFolder();
+    if (p) window.ide.window.open(p);
+  });
   C('file.open', '打开文件…', '文件', 'Ctrl+O', openFiles);
   C('workbench.openFolder', '打开文件夹…', '文件', 'Ctrl+Alt+O', () => openFolder());
   C('workbench.closeFolder', '关闭文件夹', '文件', null, closeFolder);
@@ -562,7 +575,9 @@ function registerAll() {
   C('workbench.settings', '打开设置', '首选项', 'Ctrl+,', () => openSettings());
   C('workbench.settingsJson', '打开设置 (JSON)', '首选项', null, () => editors.openFile(ctx.info.settingsPath, { pinned: true }));
   C('app.quit', '退出', '文件', null, () => window.close());
-  C('app.reload', '重新加载窗口', '开发者', null, () => window.ide.app.reload());
+  C('app.reload', '重新加载窗口', '开发者', null, async () => {
+    if (await prepareClose()) window.ide.app.reload();
+  });
 
   C('workbench.commandPalette', '命令面板…', '查看', 'Ctrl+Shift+P', commandPalette);
   C('workbench.quickOpen', '快速打开文件…', '查看', 'Ctrl+P', () => quickOpen());
@@ -606,6 +621,7 @@ function registerAll() {
     if (t && t.type === 'file' && /\.(md|markdown)$/i.test(t.path)) editors.openMarkdownPreview(t.path);
     else toast('当前文件不是 Markdown');
   });
+  C('editor.changeEncoding', '更改文件编码', '编辑器', null, encodingMenu);
   C('editor.changeLanguage', '更改语言模式', '编辑器', null, pickLanguage);
   C('editor.format', '格式化文档', '编辑器', null, ed('editor.action.formatDocument'), { hint: 'Shift+Alt+F' });
   C('editor.compareHead', '将当前文件与 HEAD 比较', 'Git', null, () => {
@@ -662,6 +678,7 @@ function registerAll() {
   C('help.welcome', '欢迎页', '帮助', null, () => editors.showWelcome());
   C('help.keys', '键盘快捷方式', '帮助', null, shortcutsTab);
   C('help.devtools', '切换开发者工具', '帮助', 'Ctrl+Shift+I', () => window.ide.app.toggleDevTools());
+  C('help.logs', '打开日志文件夹', '帮助', null, () => window.ide.app.openLogs());
   C('help.about', '关于', '帮助', null, about);
 }
 
@@ -735,8 +752,16 @@ export async function initWorkbench(state) {
     }
   });
 
+  let asking = false;
   window.ide.app.onBeforeClose(async () => {
-    if (await prepareClose()) window.ide.app.confirmClose();
+    window.ide.app.closeAck();
+    if (asking) return; // 确认框已经开着
+    asking = true;
+    try {
+      window.ide.app.confirmClose(await prepareClose());
+    } finally {
+      asking = false;
+    }
   });
 }
 

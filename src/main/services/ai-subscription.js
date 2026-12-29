@@ -1,6 +1,6 @@
 // 订阅通道：通过本机已登录的 Claude Code（claude CLI）运行 AI 助手，用的是 Claude 订阅额度而不是 API Key。
 // 只适合自己电脑上的个人使用：复用的是你自己在终端里 `claude` 登录的账号。
-// IDE 的工具以进程内 MCP 服务器（名字 lumen）提供给 Claude Code，仍由界面执行并确认；Claude Code 自带的工具全部关闭。
+// IDE 的工具以进程内 MCP 服务器（名字 turing）提供给 Claude Code，仍由界面执行并确认；Claude Code 自带的工具全部关闭。
 // 额度用完、未登录等情况返回 { fallback }，由 ai-service 切换到 API 继续。
 const { execFileSync } = require('child_process');
 const fs = require('fs');
@@ -9,7 +9,7 @@ const os = require('os');
 const { app } = require('electron');
 
 // 注意：MCP 服务器不能叫 ide，Claude Code 把这个名字留给自己的编辑器集成，会丢掉它的工具
-const SERVER = 'lumen';
+const SERVER = 'turing';
 const PREFIX = `mcp__${SERVER}__`;
 // 这些错误说明订阅本身用不了，换 API 能继续；其他错误（过载、参数错误等）换通道也没用
 const FALLBACK_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required', 'billing_error', 'rate_limit']);
@@ -89,7 +89,7 @@ function cleanEnv() {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^(CLAUDE|ANTHROPIC_|MCP_)/i.test(k) && k !== 'ELECTRON_RUN_AS_NODE') env[k] = v;
   env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'; // 不加载 claude.ai 账号里的连接器
-  env.CLAUDE_AGENT_SDK_CLIENT_APP = `lumen-ide/${app.getVersion()}`;
+  env.CLAUDE_AGENT_SDK_CLIENT_APP = `turing-ide/${app.getVersion()}`;
   return env;
 }
 

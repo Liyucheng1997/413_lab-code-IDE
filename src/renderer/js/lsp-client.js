@@ -226,7 +226,7 @@ function convertCompletion(item, model, position, defaultRange) {
     tags: item.deprecated || (item.tags || []).includes(1) ? [1] : undefined,
     commitCharacters: item.commitCharacters,
     additionalTextEdits: (item.additionalTextEdits || []).map(convertTextEdit),
-    command: item.command ? { id: 'lumen.lsp.executeCommand', title: item.command.title, arguments: [model.getLanguageId(), item.command] } : undefined,
+    command: item.command ? { id: 'turing.lsp.executeCommand', title: item.command.title, arguments: [model.getLanguageId(), item.command] } : undefined,
     _lsp: item,
     _lang: model.getLanguageId(),
   };
@@ -428,7 +428,7 @@ function registerProviders(languageId) {
       const actions = [];
       for (const a of r || []) {
         if (a.command && typeof a.command === 'string') {
-          actions.push({ title: a.title, command: { id: 'lumen.lsp.executeCommand', title: a.title, arguments: [languageId, a] } });
+          actions.push({ title: a.title, command: { id: 'turing.lsp.executeCommand', title: a.title, arguments: [languageId, a] } });
           continue;
         }
         actions.push({
@@ -437,7 +437,7 @@ function registerProviders(languageId) {
           isPreferred: a.isPreferred,
           diagnostics: context.markers,
           edit: a.edit ? await convertWorkspaceEdit(a.edit) : undefined,
-          command: a.command ? { id: 'lumen.lsp.executeCommand', title: a.command.title, arguments: [languageId, a.command] } : undefined,
+          command: a.command ? { id: 'turing.lsp.executeCommand', title: a.command.title, arguments: [languageId, a.command] } : undefined,
         });
       }
       return { actions, dispose() {} };
@@ -498,7 +498,7 @@ export function initLsp() {
   monaco.editor.onDidCreateModel(attachModel);
   for (const m of monaco.editor.getModels()) attachModel(m);
 
-  monaco.editor.registerCommand('lumen.lsp.executeCommand', async (_accessor, languageId, cmd) => {
+  monaco.editor.registerCommand('turing.lsp.executeCommand', async (_accessor, languageId, cmd) => {
     if (!cmd) return;
     await request(languageId, 'workspace/executeCommand', { command: cmd.command, arguments: cmd.arguments });
   });

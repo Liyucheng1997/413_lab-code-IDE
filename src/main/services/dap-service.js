@@ -8,15 +8,11 @@ const { EventEmitter } = require('events');
 const settings = require('./settings');
 const { which } = require('./terminal-service');
 const { NodeAdapter } = require('./node-adapter');
+const { emitter } = require('../lib/ipc');
 
-let send = () => {};
 const sessions = new Map();
 let nextId = 1;
 const pendingReverse = new Map(); // `${sessionId}:${seq}` → session
-
-function setSender(fn) {
-  send = fn;
-}
 
 const fwd = (p) => p.replace(/\\/g, '/');
 
@@ -64,8 +60,10 @@ class StdioAdapter extends EventEmitter {
 }
 
 class DebugSession {
-  constructor(id, adapter, config) {
+  constructor(id, adapter, config, sender) {
     this.id = id;
+    this.owner = sender.id;
+    this.send = emitter(sender);
     this.adapter = adapter;
     this.config = config;
     this.seq = 1;
@@ -76,7 +74,7 @@ class DebugSession {
     adapter.on('message', (m) => this.onMessage(m));
     adapter.on('exit', () => this.end());
     adapter.on('error', (err) => {
-      send('dap:event', { id: this.id, event: 'output', body: { category: 'stderr', output: `调试适配器出错：${err.message}\n` } });
+      this.send('dap:event', { id: this.id, event: 'output', body: { category: 'stderr', output: `调试适配器出错：${err.message}\n` } });
       this.end();
     });
   }
@@ -90,13 +88,13 @@ class DebugSession {
       else p.reject(new Error(msg.message || (msg.body && msg.body.error && msg.body.error.format) || '请求失败'));
     } else if (msg.type === 'event') {
       if (msg.event === 'initialized') this.resolveInitialized();
-      send('dap:event', { id: this.id, event: msg.event, body: msg.body || {} });
+      this.send('dap:event', { id: this.id, event: msg.event, body: msg.body || {} });
       if (msg.event === 'terminated') setTimeout(() => this.stop(), 200);
     } else if (msg.type === 'request') {
       // 适配器反向请求（runInTerminal 等）交给界面处理
       if (msg.command === 'runInTerminal') {
         pendingReverse.set(`${this.id}:${msg.seq}`, this);
-        send('dap:reverse', { id: this.id, seq: msg.seq, command: msg.command, arguments: msg.arguments });
+        this.send('dap:reverse', { id: this.id, seq: msg.seq, command: msg.command, arguments: msg.arguments });
       } else {
         this.adapter.write({ type: 'response', seq: this.seq++, request_seq: msg.seq, command: msg.command, success: false, message: '不支持的请求' });
       }
@@ -119,8 +117,8 @@ class DebugSession {
   // 标准启动流程：initialize → launch → (initialized) → 断点 → configurationDone
   async start() {
     this.capabilities = await this.request('initialize', {
-      clientID: 'lumen',
-      clientName: 'Lumen IDE',
+      clientID: 'turing',
+      clientName: 'Turing IDE',
       adapterID: this.config.type,
       locale: 'zh-cn',
       linesStartAt1: true,
@@ -137,7 +135,7 @@ class DebugSession {
     for (const [file, bps] of Object.entries(this.config.breakpoints || {})) {
       try {
         const r = await this.request('setBreakpoints', { source: { path: this.config.pathFix ? this.config.pathFix(file) : file }, breakpoints: bps, lines: bps.map((b) => b.line) });
-        send('dap:event', { id: this.id, event: 'lumen.breakpointsSet', body: { file, breakpoints: r.breakpoints || [] } });
+        this.send('dap:event', { id: this.id, event: 'turing.breakpointsSet', body: { file, breakpoints: r.breakpoints || [] } });
       } catch {}
     }
     if (this.capabilities.exceptionBreakpointFilters) {
@@ -155,7 +153,7 @@ class DebugSession {
     for (const p of this.pending.values()) p.reject(new Error('调试会话已结束'));
     this.pending.clear();
     sessions.delete(this.id);
-    send('dap:event', { id: this.id, event: 'lumen.ended', body: {} });
+    this.send('dap:event', { id: this.id, event: 'turing.ended', body: {} });
   }
 
   async stop() {
@@ -187,7 +185,7 @@ function compile(compiler, args, cwd) {
   });
 }
 
-async function prepare(file, opts) {
+async function prepare(file, opts, send) {
   const ext = path.extname(file).toLowerCase();
   const cwd = opts.cwd || path.dirname(file);
   if (ext === '.py' || ext === '.pyw') {
@@ -212,7 +210,7 @@ async function prepare(file, opts) {
     const isC = ext === '.c';
     const compiler = which(isC ? 'gcc' : 'g++');
     if (!gdb || !compiler) return { error: 'missing', message: `调试 C/C++ 需要 ${!compiler ? (isC ? 'gcc' : 'g++') : ''}${!compiler && !gdb ? ' 和 ' : ''}${!gdb ? 'gdb（14 及以上）' : ''}，请安装 MinGW-w64 或 MSYS2 并加入 PATH。` };
-    const outDir = path.join(os.tmpdir(), 'lumen-ide-debug');
+    const outDir = path.join(os.tmpdir(), 'turing-ide-debug');
     fs.mkdirSync(outDir, { recursive: true });
     const out = path.join(outDir, 'debug-' + Date.now() + (process.platform === 'win32' ? '.exe' : ''));
     // 用相对文件名编译：调试信息里写入绝对的中文路径时，gdb 会无法加载符号
@@ -237,15 +235,15 @@ async function prepare(file, opts) {
   return { error: 'missing', message: `暂不支持调试 ${ext || '该类型'} 文件。目前支持 Python、JavaScript、C/C++。` };
 }
 
-async function start(file, opts = {}) {
-  const cfg = await prepare(file, opts);
+async function start(sender, file, opts = {}) {
+  const cfg = await prepare(file, opts, emitter(sender));
   if (cfg.error) return cfg;
   cfg.breakpoints = opts.breakpoints || {};
   const id = nextId++;
   let adapter;
   if (cfg.inproc) adapter = new NodeAdapter(cfg.node);
   else adapter = new StdioAdapter(cfg.adapter.command, cfg.adapter.args, { cwd: cfg.launch.cwd, env: cfg.adapter.env || process.env });
-  const session = new DebugSession(id, adapter, cfg);
+  const session = new DebugSession(id, adapter, cfg, sender);
   sessions.set(id, session);
   try {
     const capabilities = await session.start();
@@ -257,7 +255,7 @@ async function start(file, opts = {}) {
 }
 
 function register(ipc) {
-  ipc.handle('dap:start', (_e, file, opts) => start(file, opts));
+  ipc.handle('dap:start', (e, file, opts) => start(e.sender, file, opts));
   ipc.handle('dap:request', (_e, id, command, args) => {
     const s = sessions.get(id);
     if (!s) throw new Error('调试会话已结束');
@@ -276,8 +274,8 @@ function register(ipc) {
   ipc.handle('dap:python-path', () => pythonPath());
 }
 
-function disposeAll() {
-  for (const s of sessions.values()) s.stop();
+function disposeFor(senderId) {
+  for (const s of [...sessions.values()]) if (s.owner === senderId) s.stop();
 }
 
-module.exports = { register, setSender, disposeAll };
+module.exports = { register, disposeFor };

@@ -1,127 +1,57 @@
-// 跨文件搜索与替换（纯 Node 实现，不依赖 ripgrep）。
-const fsp = require('fs').promises;
+// 跨文件搜索与替换：放到工作线程里执行，大项目搜索时界面、终端和调试都不受影响；
+// 新的搜索会直接终止上一次，写错的正则（灾难性回溯）也不会卡死 IDE。
 const path = require('path');
-const glob = require('./glob');
-const { listAllFiles } = require('./fs-service');
+const { Worker } = require('worker_threads');
+const settings = require('./settings');
 
-const MAX_FILE_SIZE = 2 * 1024 * 1024;
+const WORKER = path.join(__dirname, '..', 'lib', 'search-worker.js');
+const active = new Map(); // 窗口 id → { worker, cancel }
 
-function buildRegex({ query, isRegex, matchCase, wholeWord }) {
-  let src = isRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (wholeWord) src = `\\b${src}\\b`;
-  return new RegExp(src, matchCase ? 'gm' : 'gim');
-}
-
-async function candidateFiles(root, opts) {
-  const files = await listAllFiles(root);
-  const inc = glob.compile(String(opts.include || '').split(','));
-  const exc = glob.compile(String(opts.exclude || '').split(','));
-  return files.filter((f) => {
-    const rel = path.relative(root, f).replace(/\\/g, '/');
-    if (inc && !inc(rel)) return false;
-    if (exc && exc(rel)) return false;
-    return true;
+function run(task, args, onStart) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(WORKER, { workerData: { task, args } });
+    let settled = false;
+    const finish = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      worker.terminate();
+      fn(v);
+    };
+    worker.once('message', (m) => (m.error ? finish(reject, new Error(m.error)) : finish(resolve, m.result)));
+    worker.once('error', (err) => finish(reject, err));
+    worker.once('exit', () => finish(reject, new Error('搜索线程意外退出')));
+    if (onStart) onStart(() => finish(resolve, { cancelled: true, results: [], total: 0, truncated: false }));
   });
 }
 
-async function readText(file) {
-  const stat = await fsp.stat(file);
-  if (stat.size > MAX_FILE_SIZE) return null;
-  const buf = await fsp.readFile(file);
-  if (buf.subarray(0, 8000).includes(0)) return null;
-  return buf.toString('utf8');
+function withDefaults(opts) {
+  const s = settings.get();
+  return { ...opts, excludeGlobs: s.excludeGlobs, fallbackEncoding: s.fallbackEncoding };
 }
 
-async function search(root, opts) {
-  if (!opts.query) return { results: [], total: 0, truncated: false };
-  let re;
+async function find(sender, root, opts) {
+  // AI 助手的搜索（scope: 'ai'）和搜索面板互不打断
+  const key = `${sender.id}:${opts.scope || 'panel'}`;
+  const prev = active.get(key);
+  if (prev) prev();
+  let mine;
   try {
-    re = buildRegex(opts);
-  } catch (err) {
-    return { error: '正则表达式无效：' + err.message, results: [], total: 0 };
+    return await run('search', [root, withDefaults(opts)], (cancel) => {
+      mine = cancel;
+      active.set(key, cancel);
+    });
+  } finally {
+    if (active.get(key) === mine) active.delete(key);
   }
-  const max = opts.maxResults || 20000;
-  const files = await candidateFiles(root, opts);
-  const results = [];
-  let total = 0;
-  let truncated = false;
-
-  for (const file of files) {
-    let text;
-    try {
-      text = await readText(file);
-    } catch {
-      continue;
-    }
-    if (text == null) continue;
-    re.lastIndex = 0;
-    if (!re.test(text)) continue;
-
-    const lines = text.split(/\r?\n/);
-    const matches = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      re.lastIndex = 0;
-      let m;
-      while ((m = re.exec(line))) {
-        if (m[0].length === 0) {
-          re.lastIndex++;
-          continue;
-        }
-        // 预览文本过长时截取匹配附近的内容
-        const start = Math.max(0, m.index - 40);
-        matches.push({
-          line: i + 1,
-          col: m.index + 1,
-          length: m[0].length,
-          preview: line.slice(start, m.index + m[0].length + 80),
-          previewOffset: m.index - start,
-        });
-        total++;
-        if (total >= max) break;
-      }
-      if (total >= max) break;
-    }
-    if (matches.length) results.push({ file, matches });
-    if (total >= max) {
-      truncated = true;
-      break;
-    }
-  }
-  return { results, total, truncated };
 }
 
-async function replace(root, opts, replacement, onlyFiles) {
-  const re = buildRegex(opts);
-  const files = onlyFiles && onlyFiles.length ? onlyFiles : await candidateFiles(root, opts);
-  let count = 0;
-  const changed = [];
-  for (const file of files) {
-    let text;
-    try {
-      text = await readText(file);
-    } catch {
-      continue;
-    }
-    if (text == null) continue;
-    let n = 0;
-    const next = text.replace(re, (...args) => {
-      n++;
-      // 支持 $1、$& 等替换语法
-      return opts.isRegex ? args[0].replace(new RegExp(re.source, re.flags.replace('g', '')), replacement) : replacement;
-    });
-    if (n) {
-      await fsp.writeFile(file, next, 'utf8');
-      count += n;
-      changed.push(file);
-    }
-  }
-  return { count, files: changed };
+function disposeFor(senderId) {
+  for (const [key, cancel] of active) if (key.startsWith(senderId + ':')) cancel();
 }
 
 function register(ipc) {
-  ipc.handle('search:find', (_e, root, opts) => search(root, opts));
-  ipc.handle('search:replace', (_e, root, opts, replacement, files) => replace(root, opts, replacement, files));
+  ipc.handle('search:find', (e, root, opts) => find(e.sender, root, opts));
+  ipc.handle('search:replace', (_e, root, opts, replacement, files) => run('replace', [root, withDefaults(opts), replacement, files]));
 }
 
-module.exports = { register };
+module.exports = { register, disposeFor };

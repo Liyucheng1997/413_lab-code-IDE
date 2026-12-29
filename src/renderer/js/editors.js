@@ -4,6 +4,8 @@ import { bus, path, languageForFile, fileIcon, escapeHtml, debounce, formatBytes
 import { icon } from './icons.js';
 import { toast, confirm, contextMenu } from './ui.js';
 import { renderMarkdown } from './markdown.js';
+import { trackBackup, leftovers, discardBackup } from './backup.js';
+import { encodingLabel } from './encodings.js';
 
 const docs = new Map(); // norm(path) → Doc
 let untitledSeq = 1;
@@ -23,12 +25,15 @@ class Doc {
     this.encoding = info.encoding || 'utf8';
     this.mtime = info.mtime || 0;
     this.untitled = !!info.untitled;
-    this.savedVersion = model.getAlternativeVersionId();
+    this.savedVersion = info.dirty ? -1 : model.getAlternativeVersionId();
+    this.shownDirty = !!info.dirty; // 标签上当前显示的状态
+    this.backup = trackBackup(this, info.backupId);
     this.background = !!info.background; // 没有标签页引用的后台模型（例如跳转定义时加载的文件）
     this.listeners = [
       model.onDidChangeContent(() => {
         bus.emit('doc:changed', this);
-        updateDirty(this);
+        this.backup.touch();
+        if (this.isDirty() !== this.shownDirty) updateDirty(this);
         if (ctx.settings.autoSave === 'afterDelay' && !this.untitled) this.autoSave();
       }),
     ];
@@ -41,6 +46,7 @@ class Doc {
   }
   dispose() {
     this.listeners.forEach((l) => l.dispose());
+    this.backup.dispose();
     if (!this.model.isDisposed()) this.model.dispose();
     docs.delete(norm(this.path));
   }
@@ -88,12 +94,12 @@ function applyModelOptions(model) {
   if (s.detectIndentation) model.detectIndentation(s.insertSpaces, s.tabSize);
 }
 
-function newUntitled(content = '', language = 'plaintext') {
+function newUntitled(content = '', language = 'plaintext', backupId) {
   const name = `Untitled-${untitledSeq++}`;
   const p = `untitled:${name}`;
   const model = ctx.monaco.editor.createModel(content, language, ctx.monaco.Uri.parse(p));
   applyModelOptions(model);
-  const doc = new Doc(p, model, { untitled: true });
+  const doc = new Doc(p, model, { untitled: true, dirty: !!backupId, backupId });
   docs.set(norm(p), doc);
   return doc;
 }
@@ -104,7 +110,10 @@ function tabsForDoc(doc) {
   return out;
 }
 
+// 重绘标签上的“未保存”圆点。只在状态翻转时调用，不能每次按键都重建标签栏
 function updateDirty(doc) {
+  doc.shownDirty = doc.isDirty();
+  if (!doc.shownDirty) doc.backup.clear();
   for (const g of groups) g.renderTabs();
   bus.emit('dirty:changed');
 }
@@ -115,7 +124,8 @@ export function dirtyDocs() {
 
 // ---------------- 保存 ----------------
 
-export async function saveDoc(doc, { auto = false, as = false } = {}) {
+// encoding：换一种编码保存；overwrite：不检查磁盘上的文件是否被别的程序改过
+export async function saveDoc(doc, { auto = false, as = false, encoding, overwrite = false } = {}) {
   if (!doc) return false;
   let target = doc.path;
   if (doc.untitled || as) {
@@ -140,8 +150,16 @@ export async function saveDoc(doc, { auto = false, as = false } = {}) {
     text = model.getValue();
   }
   try {
-    const r = await window.ide.fs.writeFile(target, text, doc.encoding);
-    if (doc.untitled || as) {
+    const enc = encoding || doc.encoding;
+    // 编辑器内容对应的版本：写盘期间用户可能还在继续输入
+    const version = model.getAlternativeVersionId();
+    const isNew = doc.untitled || as;
+    const r = await window.ide.fs.writeFile(target, text, enc, { expectMtime: isNew || overwrite ? undefined : doc.mtime });
+    if (r.unencodable) return onUnencodable(doc, enc, { auto, as, overwrite });
+    if (r.conflict) return onConflict(doc, { auto, encoding });
+    doc.encoding = enc;
+    doc.conflict = false;
+    if (isNew) {
       // 另存为：用新路径建立文档并替换标签
       const oldPath = doc.path;
       const created = await reopenAs(doc, target, text);
@@ -157,15 +175,72 @@ export async function saveDoc(doc, { auto = false, as = false } = {}) {
       persistTabs();
     } else {
       doc.mtime = r.mtime;
-      doc.savedVersion = model.getAlternativeVersionId();
+      doc.savedVersion = version;
+      updateDirty(doc);
     }
-    updateDirty(doc);
     bus.emit('doc:saved', getDoc(target) || doc);
     return true;
   } catch (err) {
     toast('保存失败：' + err.message, 'error', 5000);
     return false;
   }
+}
+
+// 磁盘上的文件被别的程序改过：让用户决定，自动保存时只提醒不覆盖
+async function onConflict(doc, { auto, encoding }) {
+  const name = path.basename(doc.path);
+  if (auto) {
+    if (!doc.conflict) toast(`${name} 已在磁盘上被修改，自动保存已暂停。请手动保存并选择保留哪一份`, 'error', 6000);
+    doc.conflict = true;
+    return false;
+  }
+  const r = await confirm({ title: '文件已被其他程序修改', message: `${name} 在你编辑期间被其他程序改过。\n覆盖会丢掉磁盘上的新内容。`, buttons: ['比较差异', '覆盖', '取消'] });
+  if (r === 1) return saveDoc(doc, { overwrite: true, encoding });
+  if (r === 0) {
+    const info = await window.ide.fs.readFile(doc.path);
+    await openTextDiff({ path: doc.path, original: info.content || '', modified: doc.model.getValue(), title: `${name} (磁盘 ↔ 编辑器)`, key: 'conflict:' + doc.path });
+  }
+  return false;
+}
+
+async function onUnencodable(doc, enc, opts) {
+  const msg = `${path.basename(doc.path)} 里有 ${encodingLabel(enc)} 无法表示的字符`;
+  if (opts.auto) {
+    if (!doc.conflict) toast(msg + '，自动保存已暂停', 'error', 6000);
+    doc.conflict = true;
+    return false;
+  }
+  const r = await confirm({ title: '无法用当前编码保存', message: `${msg}，直接保存会变成“?”。`, buttons: ['改用 UTF-8 保存', '取消'] });
+  return r === 0 ? saveDoc(doc, { ...opts, encoding: 'utf8' }) : false;
+}
+
+// 用指定编码重新读取文件（自动识别错了的时候用）
+export async function reopenWithEncoding(doc, encoding) {
+  if (doc.isDirty() && (await confirm({ title: '重新打开', message: '未保存的更改会丢失，要继续吗？', buttons: ['继续', '取消'] })) !== 0) return;
+  const info = await window.ide.fs.readFile(doc.path, encoding);
+  if (info.kind !== 'text') return;
+  setDocText(doc, info.content);
+  doc.encoding = info.encoding;
+  doc.pinnedEncoding = true;
+  markSaved(doc, info.mtime);
+  bus.emit('editor:encoding');
+}
+
+export async function saveWithEncoding(doc, encoding) {
+  if (!(await saveDoc(doc, { encoding }))) return;
+  doc.pinnedEncoding = true;
+  bus.emit('editor:encoding');
+}
+
+function setDocText(doc, text) {
+  doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text }], () => null);
+}
+
+function markSaved(doc, mtime) {
+  doc.mtime = mtime;
+  doc.conflict = false;
+  doc.savedVersion = doc.model.getAlternativeVersionId();
+  updateDirty(doc);
 }
 
 function endRange(model) {
@@ -207,7 +282,8 @@ export async function saveActive(as = false) {
 }
 
 export async function saveAll() {
-  for (const d of dirtyDocs()) if (!d.untitled) await saveDoc(d);
+  for (const d of dirtyDocs()) if (!d.untitled && !(await saveDoc(d))) return false;
+  return true;
 }
 
 // ---------------- 编辑器分组 ----------------
@@ -215,7 +291,7 @@ export async function saveAll() {
 function editorOptions() {
   const s = ctx.settings;
   return {
-    theme: ctx.isDark ? 'lumen-dark' : 'lumen-light',
+    theme: ctx.isDark ? 'turing-dark' : 'turing-light',
     automaticLayout: true,
     fontSize: s.fontSize,
     fontFamily: s.fontFamily,
@@ -278,10 +354,6 @@ class EditorGroup {
 
     this.editor = ctx.monaco.editor.create(this.host, { ...editorOptions(), model: null });
     this.editor.onDidFocusEditorWidget(() => setActiveGroup(this));
-    this.editor.onDidChangeCursorPosition((e) => {
-      if (activeGroup === this) bus.emit('editor:cursor', this.editor);
-      if (e.reason === 3 /* Explicit 跳转 */ || e.source === 'api') return;
-    });
     this.editor.onDidChangeCursorSelection(() => activeGroup === this && bus.emit('editor:cursor', this.editor));
     this.editor.onDidBlurEditorWidget(() => {
       if (ctx.settings.autoSave === 'onFocusChange') {
@@ -316,7 +388,7 @@ class EditorGroup {
     const body = this.el;
     body.addEventListener('dragover', (e) => {
       const types = e.dataTransfer.types;
-      if (types.includes('application/x-lumen-tab') || types.includes('application/x-lumen-path') || types.includes('Files')) {
+      if (types.includes('application/x-turing-tab') || types.includes('application/x-turing-path') || types.includes('Files')) {
         e.preventDefault();
         if (!e.target.closest('.tab')) this.el.classList.add('drop-target');
       }
@@ -326,8 +398,8 @@ class EditorGroup {
     });
     body.addEventListener('drop', (e) => {
       this.el.classList.remove('drop-target');
-      const tabData = e.dataTransfer.getData('application/x-lumen-tab');
-      const p = e.dataTransfer.getData('application/x-lumen-path');
+      const tabData = e.dataTransfer.getData('application/x-turing-tab');
+      const p = e.dataTransfer.getData('application/x-turing-path');
       e.preventDefault();
       if (tabData) {
         const { group, id } = JSON.parse(tabData);
@@ -410,13 +482,13 @@ class EditorGroup {
       });
       el.addEventListener('contextmenu', (e) => contextMenu(e, this.tabMenu(tab)));
       el.addEventListener('dragstart', (e) => {
-        e.dataTransfer.setData('application/x-lumen-tab', JSON.stringify({ group: this.index, id: tab.id }));
+        e.dataTransfer.setData('application/x-turing-tab', JSON.stringify({ group: this.index, id: tab.id }));
         if (tab.path) e.dataTransfer.setData('text/plain', tab.path);
         el.classList.add('dragging');
       });
       el.addEventListener('dragend', () => el.classList.remove('dragging'));
       el.addEventListener('dragover', (e) => {
-        if (e.dataTransfer.types.includes('application/x-lumen-tab')) {
+        if (e.dataTransfer.types.includes('application/x-turing-tab')) {
           e.preventDefault();
           el.classList.add('drop-before');
         }
@@ -424,7 +496,7 @@ class EditorGroup {
       el.addEventListener('dragleave', () => el.classList.remove('drop-before'));
       el.addEventListener('drop', (e) => {
         el.classList.remove('drop-before');
-        const data = e.dataTransfer.getData('application/x-lumen-tab');
+        const data = e.dataTransfer.getData('application/x-turing-tab');
         if (!data) return;
         e.preventDefault();
         e.stopPropagation();
@@ -574,6 +646,16 @@ class EditorGroup {
     return tab;
   }
 
+  // 释放标签独占的模型和监听
+  releaseTab(tab) {
+    if (tab.listener) tab.listener.dispose();
+    if (tab.type !== 'diff') return;
+    const shown = this.diffEditor && this.diffEditor.getModel();
+    if (shown && shown.original === tab.original) this.diffEditor.setModel(null);
+    if (tab.original) tab.original.dispose();
+    if (tab.modifiedOwned) tab.modified.dispose();
+  }
+
   async closeTab(tab, { force = false } = {}) {
     const doc = tab.type === 'file' ? getDoc(tab.path) : null;
     if (doc && doc.isDirty() && !force && tabsForDoc(doc).length === 1) {
@@ -586,12 +668,7 @@ class EditorGroup {
     this.tabs.splice(i, 1);
     if (tab.type === 'file' && !tab.path.startsWith('untitled:')) bus.emit('tab:closed', tab.path);
     this.viewStates.delete(tab.id);
-    if (tab.listener) tab.listener.dispose();
-    if (tab.type === 'diff') {
-      if (this.diffEditor) this.diffEditor.setModel(null);
-      tab.original && tab.original.dispose();
-      if (tab.modifiedOwned) tab.modified.dispose();
-    }
+    this.releaseTab(tab);
     if (doc && tabsForDoc(doc).length === 0) releaseDoc(doc);
     if (this.active === tab) {
       this.active = null;
@@ -666,7 +743,7 @@ function tabLabel(tab) {
 }
 
 function tabIcon(tab) {
-  if (tab.type === 'welcome') return `<span class="file-icon fi-ink">L</span>`;
+  if (tab.type === 'welcome') return `<span class="file-icon fi-logo">${icon('logo')}</span>`;
   if (tab.type === 'diff') return `<span class="file-icon fi-blue">±</span>`;
   if (tab.type === 'markdown') return `<span class="file-icon fi-ink">${icon('eye')}</span>`;
   if (tab.type === 'html') return `<span class="file-icon fi-ink">${tab.iconText || '·'}</span>`;
@@ -855,7 +932,7 @@ export async function closeTabByKey(key) {
 }
 
 export async function openMarkdownPreview(p, group = activeGroup) {
-  let target = groups[group.index + 1] || (groups.length < 3 ? addGroup() : group);
+  const target = groups[group.index + 1] || (groups.length < 3 ? addGroup() : group);
   const existing = target.tabs.find((t) => t.type === 'markdown' && path.same(t.path, p));
   if (existing) return target.activate(existing);
   await ensureDoc(p, { background: true });
@@ -978,18 +1055,18 @@ export async function onExternalChange(paths) {
     if (!st) continue; // 删除：保留编辑器内容
     if (Math.abs(st.mtime - doc.mtime) < 1) continue;
     if (doc.isDirty()) {
-      toast(`${path.basename(p)} 已在磁盘上被修改，当前有未保存的更改`, 'error', 4000);
-      doc.mtime = st.mtime;
+      // 保留 doc.mtime 不动，保存时据此发现冲突并询问；同一次修改只提醒一次
+      if (doc.seenMtime !== st.mtime) toast(`${path.basename(p)} 已在磁盘上被修改，当前有未保存的更改。保存时可以选择保留哪一份`, 'error', 4000);
+      doc.seenMtime = st.mtime;
       continue;
     }
-    const info = await window.ide.fs.readFile(p);
+    // 用户手动选过编码时沿用，不重新猜
+    const info = await window.ide.fs.readFile(p, doc.pinnedEncoding ? doc.encoding : undefined);
     if (info.kind !== 'text') continue;
-    if (info.content !== doc.model.getValue()) {
-      doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: info.content }], () => null);
-      doc.savedVersion = doc.model.getAlternativeVersionId();
-      updateDirty(doc);
-    }
-    doc.mtime = info.mtime;
+    if (doc.isDirty()) continue; // 读取期间用户又开始编辑了
+    doc.encoding = info.encoding;
+    if (info.content !== doc.model.getValue()) setDocText(doc, info.content);
+    markSaved(doc, info.mtime);
   }
 }
 
@@ -1002,9 +1079,8 @@ export function onPathRenamed(from, to) {
     const dirty = d.isDirty();
     const model = ctx.monaco.editor.createModel(text, languageForFile(np), uriFor(np));
     applyModelOptions(model);
-    const nd = new Doc(np, model, { encoding: d.encoding, mtime: d.mtime });
-    if (!dirty) nd.savedVersion = model.getAlternativeVersionId();
-    else nd.savedVersion = -1;
+    const nd = new Doc(np, model, { encoding: d.encoding, mtime: d.mtime, dirty });
+    if (dirty) nd.backup.touch();
     docs.set(norm(np), nd);
     for (const g of groups) {
       for (const t of g.tabs) if (t.path && path.same(t.path, d.path)) t.path = np;
@@ -1058,6 +1134,42 @@ export async function restoreTabs(state) {
   return any;
 }
 
+// 恢复上次异常退出时没来得及保存的内容，返回恢复的文件数
+export async function restoreBackups() {
+  let n = 0;
+  for (const b of await leftovers()) {
+    if (b.untitled) {
+      const doc = newUntitled(b.content, b.language, b.id);
+      activeGroup.addTab({ type: 'file', path: doc.path });
+    } else {
+      const res = await ensureDoc(b.path).catch(() => null);
+      let doc = res instanceof Doc ? res : null;
+      if (doc && doc.model.getValue() === b.content) {
+        discardBackup(b.id);
+        continue;
+      }
+      if (doc) doc.dispose(); // 换成使用原备份 id 的文档；磁盘上的文件已被删掉时也能恢复
+      const model = ctx.monaco.editor.createModel(b.content, languageForFile(b.path), uriFor(b.path));
+      applyModelOptions(model);
+      doc = new Doc(b.path, model, { encoding: b.encoding, mtime: b.mtime, dirty: true, backupId: b.id });
+      docs.set(norm(b.path), doc);
+      bus.emit('doc:opened', doc);
+      if (!tabsForDoc(doc).length) activeGroup.addTab({ type: 'file', path: b.path });
+    }
+    n++;
+  }
+  if (!n) return 0;
+  removeWelcome(groups[0]);
+  // 文档对象换过了，重新显示各组当前的标签
+  for (const g of groups) {
+    const t = g.active || g.tabs[0];
+    if (t) await g.activate(t, { focus: false });
+  }
+  bus.emit('dirty:changed');
+  toast(`已恢复 ${n} 个上次未保存的文件`, 'success', 5000);
+  return n;
+}
+
 // ---------------- 初始化 ----------------
 
 export function initEditors() {
@@ -1082,7 +1194,7 @@ export function initEditors() {
   });
 
   bus.on('settings:changed', () => updateAllOptions());
-  bus.on('theme:changed', () => ctx.monaco.editor.setTheme(ctx.isDark ? 'lumen-dark' : 'lumen-light'));
+  bus.on('theme:changed', () => ctx.monaco.editor.setTheme(ctx.isDark ? 'turing-dark' : 'turing-light'));
   window.addEventListener('blur', () => {
     if (ctx.settings.autoSave === 'onFocusChange' || ctx.settings.autoSave === 'afterDelay') for (const d of dirtyDocs()) if (!d.untitled) saveDoc(d, { auto: true });
   });
@@ -1098,11 +1210,13 @@ export function initEditors() {
 }
 
 export function resetForWorkspace() {
+  for (const g of groups) for (const t of g.tabs) g.releaseTab(t);
   for (const d of [...docs.values()]) d.dispose();
   for (const g of [...groups].slice(1)) removeGroup(g);
   const g0 = groups[0];
   g0.tabs = [];
   g0.active = null;
+  g0.viewStates.clear();
   g0.editor.setModel(null);
   g0.renderTabs();
 }

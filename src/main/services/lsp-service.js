@@ -7,13 +7,9 @@ const { pathToFileURL } = require('url');
 const crypto = require('crypto');
 const settings = require('./settings');
 const { which } = require('./terminal-service');
+const { emitter } = require('../lib/ipc');
 
-let send = () => {};
-const servers = new Map(); // key: serverId|root
-
-function setSender(fn) {
-  send = fn;
-}
+const servers = new Map(); // key: serverId|root|窗口 id
 
 function pyrightPath() {
   try {
@@ -58,11 +54,15 @@ function resolveConfig(languageId, root) {
   return builtinServers(root).find((s) => s.languages.includes(languageId)) || null;
 }
 
+const keyOf = (config, root, sender) => `${config.id}|${root}|${sender.id}`;
+
 class LspServer {
-  constructor(config, root) {
+  constructor(config, root, sender) {
     this.config = config;
     this.root = root;
-    this.key = `${config.id}|${root}`;
+    this.owner = sender.id;
+    this.send = emitter(sender);
+    this.key = keyOf(config, root, sender);
     this.seq = 1;
     this.pending = new Map();
     this.buffer = Buffer.alloc(0);
@@ -95,14 +95,14 @@ class LspServer {
 
     this.proc = spawn(file, args, { cwd: this.root, env, windowsHide: true, shell: useShell });
     this.proc.stdout.on('data', (chunk) => this.onData(chunk));
-    this.proc.stderr.on('data', (d) => send('lsp:log', { server: config.name, text: d.toString() }));
+    this.proc.stderr.on('data', (d) => this.send('lsp:log', { server: config.name, text: d.toString() }));
     this.proc.on('exit', (code) => this.onExit(code));
     this.proc.on('error', (err) => this.onExit(-1, err));
 
     const rootUri = pathToFileURL(this.root).href;
     this.ready = this.request('initialize', {
       processId: process.pid,
-      clientInfo: { name: 'Lumen IDE', version: app.getVersion() },
+      clientInfo: { name: 'Turing IDE', version: app.getVersion() },
       locale: 'zh-cn',
       rootPath: this.root,
       rootUri,
@@ -149,7 +149,7 @@ class LspServer {
     }).then((res) => {
       this.capabilities = res.capabilities || {};
       this.notify('initialized', {});
-      send('lsp:status', { server: config.name, languages: config.languages, root: this.root, state: 'ready' });
+      this.send('lsp:status', { server: config.name, languages: config.languages, root: this.root, state: 'ready' });
       return this.capabilities;
     });
     return this.ready;
@@ -189,11 +189,11 @@ class LspServer {
       return;
     }
     if (msg.id !== undefined && msg.method) return this.onServerRequest(msg);
-    send('lsp:notification', { server: this.config.name, root: this.root, method: msg.method, params: msg.params });
+    this.send('lsp:notification', { server: this.config.name, root: this.root, method: msg.method, params: msg.params });
   }
 
   onServerRequest(msg) {
-    let result = null;
+    let result;
     switch (msg.method) {
       case 'workspace/configuration':
         result = (msg.params.items || []).map((item) => {
@@ -205,7 +205,7 @@ class LspServer {
         result = [{ uri: pathToFileURL(this.root).href, name: path.basename(this.root) }];
         break;
       case 'workspace/applyEdit':
-        send('lsp:apply-edit', { edit: msg.params.edit });
+        this.send('lsp:apply-edit', { edit: msg.params.edit });
         result = { applied: true };
         break;
       default:
@@ -249,8 +249,8 @@ class LspServer {
     this.dead = true;
     for (const p of this.pending.values()) p.reject(new Error('语言服务器已退出'));
     this.pending.clear();
-    servers.delete(this.key);
-    send('lsp:status', { server: this.config.name, languages: this.config.languages, root: this.root, state: 'stopped', message: err ? err.message : `退出码 ${code}` });
+    if (servers.get(this.key) === this) servers.delete(this.key);
+    this.send('lsp:status', { server: this.config.name, languages: this.config.languages, root: this.root, state: 'stopped', message: err ? err.message : `退出码 ${code}` });
   }
 
   stop() {
@@ -265,14 +265,15 @@ class LspServer {
   }
 }
 
-async function ensure(languageId, root) {
+async function ensure(sender, languageId, root) {
+  const send = emitter(sender);
   const config = resolveConfig(languageId, root);
   if (!config) return { ok: false, reason: 'none' };
   if (config.node === null) return { ok: false, reason: 'missing', message: '未找到 pyright' };
-  const key = `${config.id}|${root}`;
+  const key = keyOf(config, root, sender);
   let server = servers.get(key);
   if (!server) {
-    server = new LspServer(config, root);
+    server = new LspServer(config, root, sender);
     servers.set(key, server);
     send('lsp:status', { server: config.name, languages: config.languages, root, state: 'starting' });
     server.start().catch((err) => {
@@ -289,43 +290,45 @@ async function ensure(languageId, root) {
   }
 }
 
-function serverFor(languageId, root) {
+function serverFor(sender, languageId, root) {
   const config = resolveConfig(languageId, root);
-  return config && servers.get(`${config.id}|${root}`);
+  return config && servers.get(keyOf(config, root, sender));
 }
 
-function disposeAll() {
-  for (const s of servers.values()) s.stop();
-  servers.clear();
+function disposeFor(senderId) {
+  for (const s of [...servers.values()]) if (s.owner === senderId) {
+    s.stop();
+    servers.delete(s.key);
+  }
 }
 
 function register(ipc) {
-  ipc.handle('lsp:start', (_e, languageId, root) => ensure(languageId, root));
-  ipc.handle('lsp:request', async (_e, languageId, root, method, params) => {
-    const s = serverFor(languageId, root);
+  ipc.handle('lsp:start', (e, languageId, root) => ensure(e.sender, languageId, root));
+  ipc.handle('lsp:request', async (e, languageId, root, method, params) => {
+    const s = serverFor(e.sender, languageId, root);
     if (!s) throw new Error('语言服务器未启动');
     await s.ready;
     return s.request(method, params);
   });
-  ipc.on('lsp:notify', (_e, languageId, root, method, params) => {
-    const s = serverFor(languageId, root);
+  ipc.on('lsp:notify', (e, languageId, root, method, params) => {
+    const s = serverFor(e.sender, languageId, root);
     if (s) s.ready.then(() => s.notify(method, params)).catch(() => {});
   });
-  ipc.handle('lsp:restart', (_e, languageId, root) => {
-    const s = serverFor(languageId, root);
+  ipc.handle('lsp:restart', (e, languageId, root) => {
+    const s = serverFor(e.sender, languageId, root);
     if (s) {
       s.stop();
       servers.delete(s.key);
     }
-    return ensure(languageId, root);
+    return ensure(e.sender, languageId, root);
   });
-  ipc.handle('lsp:list', () => [...servers.values()].map((s) => ({ name: s.config.name, root: s.root, languages: s.config.languages })));
-  ipc.handle('lsp:stop-root', (_e, root) => {
-    for (const s of [...servers.values()]) if (s.root === root) {
+  ipc.handle('lsp:list', (e) => [...servers.values()].filter((s) => s.owner === e.sender.id).map((s) => ({ name: s.config.name, root: s.root, languages: s.config.languages })));
+  ipc.handle('lsp:stop-root', (e, root) => {
+    for (const s of [...servers.values()]) if (s.root === root && s.owner === e.sender.id) {
       s.stop();
       servers.delete(s.key);
     }
   });
 }
 
-module.exports = { register, setSender, disposeAll };
+module.exports = { register, disposeFor };

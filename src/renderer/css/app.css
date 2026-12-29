@@ -1,4 +1,4 @@
-/* Lumen IDE 工作台样式。颜色、圆角、阴影全部引用 tokens.css 中的变量。 */
+/* 图灵IDE 工作台样式。颜色、圆角、阴影全部引用 tokens.css 中的变量。 */
 :root {
   --titlebar-h: 44px;
   --statusbar-h: 26px;
@@ -20,7 +20,10 @@ svg.ico { width: 18px; height: 18px; }
 /* ---------- 顶栏 ---------- */
 #titlebar { height: var(--titlebar-h); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 0 0 12px; -webkit-app-region: drag; }
 #titlebar button, #titlebar .menu-root { -webkit-app-region: no-drag; }
-.logo-mark { width: 26px; height: 26px; border-radius: 8px; background: var(--ink); color: var(--ink-text); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; letter-spacing: -0.04em; flex: none; }
+.logo-mark { width: 26px; height: 26px; border-radius: 7px; background: var(--ink); color: var(--ink-text); --brand-head: var(--brand-blue); display: flex; align-items: center; justify-content: center; flex: none; }
+.logo-mark .logo { width: 100%; height: 100%; }
+.logo-mark.logo-lg { width: 64px; height: 64px; border-radius: 16px; }
+.welcome-brand { display: flex; align-items: center; gap: 18px; margin-bottom: 32px; }
 #menubar { display: flex; gap: 2px; margin-left: 4px; }
 .menu-root { height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text-2); font-size: 13px; }
 .menu-root:hover, .menu-root.open { background: var(--hover); color: var(--text); }
@@ -114,6 +117,8 @@ body.resizing iframe, body.resizing .monaco-editor, body.resizing .xterm { point
 .fi-green { background: #248a3d; }
 .fi-orange { background: #c93400; }
 .fi-ink { background: #48484a; }
+.fi-logo { background: var(--ink); color: var(--ink-text); --brand-head: var(--brand-blue); }
+.fi-logo .logo { width: 100%; height: 100%; }
 .fi-gray { background: #aeaeb2; }
 :root[data-theme='dark'] .fi-blue { background: #0a84ff; }
 :root[data-theme='dark'] .fi-ink { background: #8e8e93; }
@@ -173,7 +178,7 @@ body.resizing iframe, body.resizing .monaco-editor, body.resizing .xterm { point
 /* 欢迎页 / 图片预览 / 不支持文件 */
 .welcome { max-width: 860px; margin: 0 auto; padding: 56px 40px 40px; }
 .welcome h1 { font-size: 34px; font-weight: 600; letter-spacing: -0.03em; margin: 0 0 6px; }
-.welcome .sub { color: var(--text-2); font-size: 15px; margin: 0 0 32px; }
+.welcome .sub { color: var(--text-2); font-size: 15px; margin: 0; }
 .welcome-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; }
 .welcome h2 { font-size: 13px; font-weight: 600; color: var(--text-3); margin: 0 0 10px; }
 .welcome-actions { display: flex; flex-direction: column; gap: 6px; }

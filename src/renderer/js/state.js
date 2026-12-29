@@ -6,6 +6,7 @@ export const ctx = {
   settings: {},
   monaco: null,
   info: {},
+  windowId: 0,
   isDark: false,
 };
 
@@ -13,6 +14,15 @@ export async function updateSettings(patch) {
   ctx.settings = await window.ide.settings.set(patch);
   bus.emit('settings:changed', ctx.settings, patch);
   return ctx.settings;
+}
+
+// 其他窗口改了设置：同步过来
+export function initSettingsSync() {
+  window.ide.settings.onChanged(({ settings, patch, from }) => {
+    if (from === ctx.windowId) return;
+    ctx.settings = settings;
+    bus.emit('settings:changed', settings, patch);
+  });
 }
 
 export async function reloadSettings() {
@@ -32,8 +42,9 @@ export function saveState(patch) {
   }, 400);
 }
 
-export function flushState() {
+export async function flushState() {
   clearTimeout(stateTimer);
-  if (Object.keys(pendingState).length) window.ide.state.set(pendingState);
+  const patch = pendingState;
   pendingState = {};
+  if (Object.keys(patch).length) await window.ide.state.set(patch);
 }

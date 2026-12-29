@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self' app:; script-src 'self' app: 'unsafe-eval'; style-src 'self' app: 'unsafe-inline'; img-src 'self' app: data: blob:; font-src 'self' app: data:; worker-src 'self' app: blob:; connect-src 'self' app:" />
-    <title>Lumen IDE</title>
+    <title>图灵IDE</title>
     <link rel="stylesheet" href="css/tokens.css" />
     <link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css" />
     <link rel="stylesheet" data-name="vs/editor/editor.main" href="../../node_modules/monaco-editor/min/vs/editor/editor.main.css" />
@@ -12,12 +12,12 @@
   <body>
     <div id="app">
       <header id="titlebar">
-        <div class="logo-mark">L</div>
+        <div class="logo-mark" data-icon="logo"></div>
         <nav id="menubar"></nav>
         <div class="titlebar-drag"></div>
         <button id="command-center" class="command-center" title="搜索文件、命令（Ctrl+P）">
           <span class="cc-icon" data-icon="search"></span>
-          <span id="command-center-label">Lumen IDE</span>
+          <span id="command-center-label">图灵IDE</span>
         </button>
         <div class="titlebar-drag"></div>
         <button id="ai-toggle" class="titlebar-btn" title="展开/折叠 AI 助手 (Ctrl+Alt+I)"><span data-icon="sparkle"></span><span>AI 助手</span></button>

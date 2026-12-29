@@ -6,7 +6,7 @@ import { toast, confirm, prompt, contextMenu } from './ui.js';
 import { registerCommand, keyLabel } from './commands.js';
 import * as editors from './editors.js';
 import { newTerminal, runInTerminal, killTerminal } from './terminal.js';
-import { appendOutput, appendResult, clearConsole, setEvaluator } from './debug-console.js';
+import { appendOutput, clearConsole, setEvaluator } from './debug-console.js';
 
 // ---------------- 断点 ----------------
 // norm(path) → { path, items: [{ line, condition, logMessage, enabled, verified }] }
@@ -813,13 +813,13 @@ export function initDebug() {
         appendOutput(`\n程序已退出，退出码 ${body.exitCode}\n`, 'console');
         break;
       case 'terminated':
-      case 'lumen.ended':
+      case 'turing.ended':
         if (session && session.id === id) {
           appendOutput('调试会话已结束\n', 'console');
           endSession();
         }
         break;
-      case 'lumen.breakpointsSet':
+      case 'turing.breakpointsSet':
         markVerified(body.file, body.breakpoints);
         break;
     }

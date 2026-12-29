@@ -46,6 +46,7 @@ const DEFS = [
 
   { s: 'files', key: 'autoSave', title: '自动保存', type: 'select', options: [['off', '关闭'], ['afterDelay', '延迟后保存'], ['onFocusChange', '失去焦点时保存']] },
   { s: 'files', key: 'autoSaveDelay', title: '自动保存延迟（毫秒）', type: 'number', min: 100, max: 60000 },
+  { s: 'files', key: 'fallbackEncoding', title: '非 UTF-8 文件的编码', desc: 'UTF-8 和带 BOM 的文件会自动识别，其余文件按这里的编码打开。单个文件可在状态栏切换', type: 'select', options: [['gb18030', 'GB18030（GBK，简体中文）'], ['big5', 'Big5（繁体中文）'], ['shiftjis', 'Shift JIS（日文）'], ['euckr', 'EUC-KR（韩文）'], ['latin1', 'ISO 8859-1']] },
   { s: 'files', key: 'excludeGlobs', title: '排除的文件', desc: '文件索引、快速打开和搜索会跳过这些路径（每行一个 glob）', type: 'list' },
 
   { s: 'terminal', key: 'terminalFontSize', title: '终端字号', type: 'number', min: 8, max: 40 },
@@ -62,11 +63,11 @@ const DEFS = [
   { s: 'ai', key: 'aiAutoApply', title: '自动应用文件修改', desc: '关闭时每次修改都会先显示差异，由你确认', type: 'bool' },
   { s: 'ai', key: 'aiAutoRun', title: '全自动', desc: '开启后运行命令、新建项目、删除文件也不再确认。建议只在信任的项目中开启', type: 'bool' },
   { s: 'ai', key: 'aiWebSearch', title: '允许搜索网页', desc: '让 AI 查文档、查报错（仅官方接口，搜索按次计费）', type: 'bool' },
-  { s: 'ai', key: 'aiProjectsDir', title: '新项目默认位置', desc: 'AI 新建项目时的默认父目录。留空则使用当前工作区的上一级，或“文档/LumenProjects”', type: 'text' },
+  { s: 'ai', key: 'aiProjectsDir', title: '新项目默认位置', desc: 'AI 新建项目时的默认父目录。留空则使用当前工作区的上一级，或“文档/TuringProjects”', type: 'text' },
   { s: 'update', key: 'autoUpdate', title: '自动更新', desc: '启动后和每隔 4 小时检查一次新版本，在后台下载，关闭 IDE 时自动安装。便携版只提示，不自动安装', type: 'bool' },
   { s: 'update', key: '__update', title: '检查更新', desc: '立即检查 GitHub 上是否有新版本', type: 'update' },
   { s: 'run', key: 'pythonPath', title: 'Python 解释器', desc: '调试 Python 时使用的解释器完整路径，留空则使用 PATH 中的 python。需要安装 debugpy', type: 'text' },
-  { s: 'run', key: 'runCommands', title: '自定义运行命令', desc: '按扩展名覆盖 F5 运行命令。可用变量：${file} ${fileDir} ${fileBase} ${fileNoExt} ${outFile}', type: 'json', placeholder: '{\n  ".py": "python -u \\"${file}\\""\n}' },
+  { s: 'run', key: 'runCommands', title: '自定义运行命令', desc: '按扩展名覆盖“运行”（Ctrl+F5）使用的命令。可用变量：${file} ${fileDir} ${fileBase} ${fileNoExt} ${outFile}', type: 'json', placeholder: '{\n  ".py": "python -u \\"${file}\\""\n}' },
   { s: 'run', key: 'lsp', title: '自定义语言服务器', desc: '按语言 ID 指定服务器命令，例如 { "go": { "command": "gopls", "args": [] } }', type: 'json', placeholder: '{\n  "cpp": { "command": "clangd", "args": [] }\n}' },
 ];
 

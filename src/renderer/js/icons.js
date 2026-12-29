@@ -56,7 +56,11 @@ const P = {
   clear: '<path d="M4 6h16M4 12h10M4 18h7"/><path d="m15 15 6 6M21 15l-6 6"/>',
 };
 
+// 品牌标记（图灵机：纸带 + 读写头，拼成 T）。底色跟随所在元素，图形用 currentColor 和主题蓝
+const LOGO = '<rect x="2.6" y="3.7" width="3.2" height="3.2" rx=".7" fill="currentColor"/><rect x="10.2" y="3.7" width="3.2" height="3.2" rx=".7" fill="currentColor"/><rect x="6.4" y="3.7" width="3.2" height="8.9" rx=".7" fill="var(--brand-head)"/>';
+
 export function icon(name, cls = '') {
+  if (name === 'logo') return `<svg class="ico logo ${cls}" viewBox="0 0 16 16">${LOGO}</svg>`;
   return `<svg class="ico ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${P[name] || ''}</svg>`;
 }
 

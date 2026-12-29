@@ -1,5 +1,5 @@
 // 资源管理器：文件树（懒加载）、新建/重命名/删除/复制/移动、拖放、Git 状态标记。
-import { ctx, saveState } from './state.js';
+import { saveState } from './state.js';
 import { bus, path, fileIcon, escapeHtml, h, norm, isWin } from './util.js';
 import { icon } from './icons.js';
 import { toast, confirm, contextMenu } from './ui.js';
@@ -350,13 +350,13 @@ async function toggle(n) {
 
 function setupDrag(el, n) {
   el.addEventListener('dragstart', (e) => {
-    e.dataTransfer.setData('application/x-lumen-path', n.path);
+    e.dataTransfer.setData('application/x-turing-path', n.path);
     e.dataTransfer.setData('text/plain', n.path);
     e.dataTransfer.effectAllowed = 'copyMove';
   });
   el.addEventListener('dragover', (e) => {
     const types = e.dataTransfer.types;
-    if (!types.includes('application/x-lumen-path') && !types.includes('Files')) return;
+    if (!types.includes('application/x-turing-path') && !types.includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = types.includes('Files') ? 'copy' : 'move';
     el.classList.add('drop-target');
@@ -367,7 +367,7 @@ function setupDrag(el, n) {
     e.stopPropagation();
     el.classList.remove('drop-target');
     const dir = n.isDir ? n : n.parent;
-    const src = e.dataTransfer.getData('application/x-lumen-path');
+    const src = e.dataTransfer.getData('application/x-turing-path');
     if (src) {
       const to = path.join(dir.path, path.basename(src));
       if (path.same(src, to) || path.isInside(src, dir.path)) return;
@@ -439,7 +439,7 @@ export function setGitStatus(status) {
   gitDirs = new Map();
   if (status && status.isRepo) {
     for (const f of status.files) {
-      let st = f.index === '?' ? 'U' : f.worktree === 'D' || f.index === 'D' ? 'D' : f.index === 'A' && f.worktree === ' ' ? 'A' : f.index === 'U' || f.worktree === 'U' ? 'C' : 'M';
+      const st = f.index === '?' ? 'U' : f.worktree === 'D' || f.index === 'D' ? 'D' : f.index === 'A' && f.worktree === ' ' ? 'A' : f.index === 'U' || f.worktree === 'U' ? 'C' : 'M';
       gitStatus.set(norm(f.path), st);
       let d = path.dirname(f.path);
       while (rootNode && path.isInside(rootNode.path, d) && !path.same(d, rootNode.path)) {
@@ -509,12 +509,12 @@ export function initExplorer() {
   });
   // 拖到空白处 = 复制到根目录
   treeEl.addEventListener('dragover', (e) => {
-    if (rootNode && (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes('application/x-lumen-path'))) e.preventDefault();
+    if (rootNode && (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes('application/x-turing-path'))) e.preventDefault();
   });
   treeEl.addEventListener('drop', async (e) => {
     if (!rootNode || e.target.closest('.tree-row')) return;
     e.preventDefault();
-    const src = e.dataTransfer.getData('application/x-lumen-path');
+    const src = e.dataTransfer.getData('application/x-turing-path');
     if (src) {
       const to = path.join(rootNode.path, path.basename(src));
       if (!path.same(src, to)) {

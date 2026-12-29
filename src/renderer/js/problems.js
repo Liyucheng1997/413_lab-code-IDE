@@ -82,5 +82,5 @@ export function initProblems(container) {
 // F8 / Shift+F8：跳到下一个/上一个问题（跨文件）
 export function nextProblem(dir = 1) {
   const ed = editors.activeEditor();
-  if (ed) ed.trigger('lumen', dir > 0 ? 'editor.action.marker.nextInFiles' : 'editor.action.marker.prevInFiles', null);
+  if (ed) ed.trigger('turing', dir > 0 ? 'editor.action.marker.nextInFiles' : 'editor.action.marker.prevInFiles', null);
 }

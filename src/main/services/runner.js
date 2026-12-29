@@ -47,7 +47,7 @@ function vars(file) {
   const ext = path.extname(file);
   const dir = path.dirname(file);
   const noExt = path.basename(file, ext);
-  const outDir = path.join(os.tmpdir(), 'lumen-ide-build');
+  const outDir = path.join(os.tmpdir(), 'turing-ide-build');
   fs.mkdirSync(outDir, { recursive: true });
   return {
     file,

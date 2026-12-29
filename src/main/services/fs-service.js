@@ -3,21 +3,17 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { shell } = require('electron');
-const glob = require('./glob');
+const glob = require('../lib/glob');
+const codec = require('../lib/text-codec');
+const { listFiles } = require('../lib/search-core');
+const { emitter } = require('../lib/ipc');
 const settings = require('./settings');
+const log = require('./logger');
 
 const IMAGE_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon', '.svg': 'image/svg+xml' };
 const MAX_TEXT_SIZE = 50 * 1024 * 1024;
 
-let send = () => {};
-let watcher = null;
-let watchRoot = null;
-let pending = new Set();
-let flushTimer = null;
-
-function setSender(fn) {
-  send = fn;
-}
+const watchers = new Map(); // 窗口 id → { watcher, timer, pending }
 
 function excluder(root) {
   const test = glob.compile(settings.get().excludeGlobs);
@@ -44,54 +40,36 @@ async function readDir(dir) {
   return list;
 }
 
-function looksBinary(buf) {
-  const n = Math.min(buf.length, 8000);
-  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
-}
-
-// 识别 BOM / UTF-16，其余按 UTF-8 解码
-function decode(buf) {
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { text: buf.slice(3).toString('utf8'), encoding: 'utf8bom' };
-  if (buf[0] === 0xff && buf[1] === 0xfe) return { text: buf.slice(2).toString('utf16le'), encoding: 'utf16le' };
-  if (buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.from(buf.slice(2));
-    swapped.swap16();
-    return { text: swapped.toString('utf16le'), encoding: 'utf16be' };
-  }
-  return { text: buf.toString('utf8'), encoding: 'utf8' };
-}
-
-function encode(text, encoding) {
-  if (encoding === 'utf8bom') return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]);
-  if (encoding === 'utf16le') return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
-  if (encoding === 'utf16be') {
-    const b = Buffer.from(text, 'utf16le');
-    b.swap16();
-    return Buffer.concat([Buffer.from([0xfe, 0xff]), b]);
-  }
-  return Buffer.from(text, 'utf8');
-}
-
-async function readFile(file) {
+// encoding 为空时自动识别；指定时按该编码打开（状态栏“通过编码重新打开”）
+async function readFile(file, encoding) {
   const stat = await fsp.stat(file);
   const ext = path.extname(file).toLowerCase();
-  if (IMAGE_EXT[ext]) {
+  if (IMAGE_EXT[ext] && !encoding) {
     const buf = await fsp.readFile(file);
     return { kind: 'image', size: stat.size, mtime: stat.mtimeMs, dataUrl: `data:${IMAGE_EXT[ext]};base64,${buf.toString('base64')}` };
   }
   if (stat.size > MAX_TEXT_SIZE) return { kind: 'toolarge', size: stat.size, mtime: stat.mtimeMs };
   const buf = await fsp.readFile(file);
-  if (looksBinary(buf)) return { kind: 'binary', size: stat.size, mtime: stat.mtimeMs };
-  const { text, encoding } = decode(buf);
-  return { kind: 'text', content: text, encoding, size: stat.size, mtime: stat.mtimeMs };
+  if (!encoding && codec.looksBinary(buf)) return { kind: 'binary', size: stat.size, mtime: stat.mtimeMs };
+  const r = encoding ? { text: codec.decodeAs(buf, encoding), encoding } : codec.decode(buf, settings.get().fallbackEncoding);
+  return { kind: 'text', content: r.text, encoding: r.encoding, size: stat.size, mtime: stat.mtimeMs };
 }
 
-async function writeFile(file, content, encoding = 'utf8') {
+// 写入文本。返回 { mtime }，或者没有写入的原因：
+//   { conflict: true }     磁盘上的文件在 expectMtime 之后被别的程序改过，且内容不同
+//   { unencodable: true }  内容里有该编码表示不了的字符
+async function writeFile(file, content, encoding = 'utf8', { expectMtime } = {}) {
+  if (!codec.canEncode(content, encoding)) return { unencodable: true };
+  const data = codec.encode(content, encoding);
+  if (expectMtime) {
+    const st = await fsp.stat(file).catch(() => null);
+    if (st && Math.abs(st.mtimeMs - expectMtime) >= 1 && !(await fsp.readFile(file)).equals(data)) return { conflict: true };
+  }
   await fsp.mkdir(path.dirname(file), { recursive: true });
-  await fsp.writeFile(file, encode(content, encoding));
-  const stat = await fsp.stat(file);
-  return { mtime: stat.mtimeMs };
+  // 直接写原文件而不是“临时文件 + 改名”：后者会破坏符号链接、硬链接和文件权限。
+  // 写到一半断电的情况由未保存内容的备份兜底（保存成功后才删除备份）
+  await fsp.writeFile(file, data);
+  return { mtime: (await fsp.stat(file)).mtimeMs };
 }
 
 async function exists(p) {
@@ -138,61 +116,49 @@ async function copy(from, toDir) {
 }
 
 // 列出工作区所有文件（用于 Ctrl+P 快速打开），跳过排除目录
-async function listAllFiles(root, limit = 50000) {
-  const isExcluded = excluder(root);
-  const out = [];
-  const stack = [root];
-  while (stack.length && out.length < limit) {
-    const dir = stack.pop();
-    let entries;
-    try {
-      entries = await fsp.readdir(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
-      const p = path.join(dir, e.name);
-      if (isExcluded(p)) continue;
-      if (e.isDirectory()) stack.push(p);
-      else if (e.isFile()) out.push(p);
-    }
-  }
-  return out;
-}
+const listAllFiles = (root) => listFiles(root, settings.get().excludeGlobs);
 
-// 监听整个工作区，合并 150ms 内的变化后统一通知渲染进程
-function watch(root) {
-  unwatch();
-  watchRoot = root;
+// 监听整个工作区，合并 150ms 内的变化后统一通知该窗口
+function watch(sender, root) {
+  unwatch(sender.id);
+  const emit = emitter(sender);
   const isExcluded = excluder(root);
+  const w = { watcher: null, timer: null, pending: new Set() };
   try {
-    watcher = fs.watch(root, { recursive: true }, (_type, name) => {
+    w.watcher = fs.watch(root, { recursive: true }, (_type, name) => {
       if (!name) return;
       const abs = path.join(root, name.toString());
-      if (isExcluded(abs) && !abs.includes(`${path.sep}.git${path.sep}HEAD`)) return;
-      pending.add(abs);
-      clearTimeout(flushTimer);
-      flushTimer = setTimeout(() => {
-        const paths = [...pending];
-        pending = new Set();
-        send('fs:changed', { root: watchRoot, paths });
+      if (isExcluded(abs) && !abs.endsWith(`${path.sep}.git${path.sep}HEAD`)) return;
+      w.pending.add(abs);
+      clearTimeout(w.timer);
+      w.timer = setTimeout(() => {
+        const paths = [...w.pending];
+        w.pending.clear();
+        emit('fs:changed', { root, paths });
       }, 150);
     });
-    watcher.on('error', () => {});
+    w.watcher.on('error', (err) => {
+      log.warn('文件监听中断：', root, err.message);
+      unwatch(sender.id);
+    });
+    watchers.set(sender.id, w);
   } catch (err) {
-    console.warn('watch failed', err.message);
+    log.warn('无法监听文件夹：', root, err.message);
   }
 }
 
-function unwatch() {
-  if (watcher) watcher.close();
-  watcher = null;
+function unwatch(senderId) {
+  const w = watchers.get(senderId);
+  if (!w) return;
+  watchers.delete(senderId);
+  clearTimeout(w.timer);
+  w.watcher.close();
 }
 
 function register(ipc) {
   ipc.handle('fs:read-dir', (_e, dir) => readDir(dir));
-  ipc.handle('fs:read-file', (_e, file) => readFile(file));
-  ipc.handle('fs:write-file', (_e, file, content, encoding) => writeFile(file, content, encoding));
+  ipc.handle('fs:read-file', (_e, file, encoding) => readFile(file, encoding));
+  ipc.handle('fs:write-file', (_e, file, content, encoding, opts) => writeFile(file, content, encoding, opts));
   ipc.handle('fs:create-file', (_e, file) => createFile(file));
   ipc.handle('fs:create-dir', (_e, dir) => createDir(dir));
   ipc.handle('fs:rename', (_e, from, to) => rename(from, to));
@@ -208,7 +174,7 @@ function register(ipc) {
     }
   });
   ipc.handle('fs:list-all', (_e, root) => listAllFiles(root));
-  ipc.handle('fs:watch', (_e, root) => watch(root));
+  ipc.handle('fs:watch', (e, root) => watch(e.sender, root));
 }
 
-module.exports = { register, setSender, unwatch, readFile, listAllFiles, excluder };
+module.exports = { register, disposeFor: unwatch, readFile };

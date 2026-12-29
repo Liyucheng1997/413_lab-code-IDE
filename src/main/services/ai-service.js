@@ -9,20 +9,16 @@ const fs = require('fs');
 const path = require('path');
 const settings = require('./settings');
 const subscription = require('./ai-subscription');
+const { emitter } = require('../lib/ipc');
 
 const DEFAULT_MODEL = 'claude-opus-5-5';
 const MAX_ROUNDS = 200;
 // 服务端网页搜索（仅官方接口）：查文档、查报错
 const WEB_SEARCH = { type: 'web_search_20260209', name: 'web_search', max_uses: 8 };
 
-let send = () => {};
-const sessions = new Map(); // sessionId → { messages, stream, running, aborted }
+const sessions = new Map(); // sessionId → { messages, stream, running, aborted, owner, send }
 const pendingTools = new Map(); // callId → { resolve }
 let toolSeq = 1;
-
-function setSender(fn) {
-  send = fn;
-}
 
 // ---------------- API Key ----------------
 
@@ -240,7 +236,7 @@ function validateInput(name, input) {
 // 系统提示保持固定（便于提示缓存）；每轮变化的 IDE 状态放在用户消息里
 function systemPrompt() {
   return [
-    '你是 Lumen IDE 内置的 AI 软件工程师。你不只是回答问题：你可以直接在用户的电脑上新建项目、创建和修改文件、运行程序和命令、查看终端与 IDE 输出，像一位真正的程序员一样把任务做完。',
+    '你是图灵IDE 内置的 AI 软件工程师。你不只是回答问题：你可以直接在用户的电脑上新建项目、创建和修改文件、运行程序和命令、查看终端与 IDE 输出，像一位真正的程序员一样把任务做完。',
     `操作系统：${process.platform === 'win32' ? 'Windows，命令使用 PowerShell 语法（用 ; 连接命令，不要用 &&）' : process.platform}。`,
     '每条用户消息开头的 <ide_state> 是 IDE 当前状态（工作区、打开的文件、光标、选中代码、问题数量），用它理解用户指的是什么。',
     '',
@@ -269,22 +265,25 @@ function systemPrompt() {
 // ---------------- 对话循环 ----------------
 
 function emit(sessionId, payload) {
-  send('ai:event', { sessionId, ...payload });
+  const session = sessions.get(sessionId);
+  if (session) session.send('ai:event', { sessionId, ...payload });
 }
 
 // 让界面执行工具，等待结果
 function callTool(sessionId, id, name, input) {
   const callId = toolSeq++;
+  const session = sessions.get(sessionId);
+  if (!session) return Promise.resolve({ content: '对话已关闭', isError: true });
   return new Promise((resolve) => {
     pendingTools.set(callId, { resolve, sessionId });
-    send('ai:tool-call', { sessionId, callId, id, name, input });
+    session.send('ai:tool-call', { sessionId, callId, id, name, input });
   });
 }
 
-async function runTurn(sessionId, userText, ctx) {
+async function runTurn(sender, sessionId, userText, ctx) {
   let session = sessions.get(sessionId);
   if (!session) {
-    session = { messages: [], running: false, mode: null };
+    session = { messages: [], running: false, mode: null, owner: sender.id, send: emitter(sender) };
     sessions.set(sessionId, session);
   }
   if (session.running) throw new Error('上一条消息还在处理中');
@@ -434,11 +433,28 @@ function stop(sessionId) {
       p.resolve({ content: '用户已停止', isError: true });
     }
   }
-  // 停止 AI 时一并结束它启动的命令
+  // 停止 AI 时一并结束它启动的命令（只管这个窗口的）
+  killCommands(s.owner);
+}
+
+function killCommands(owner) {
   for (const proc of running.values()) {
+    if (proc.owner !== owner) continue;
     proc.killedByUser = true;
     killTree(proc);
   }
+}
+
+function reset(sessionId) {
+  stop(sessionId);
+  const s = sessions.get(sessionId);
+  if (s) subscription.close(s);
+  sessions.delete(sessionId);
+}
+
+function disposeFor(senderId) {
+  for (const [id, s] of [...sessions]) if (s.owner === senderId) reset(id);
+  killCommands(senderId);
 }
 
 // 运行命令（用户确认后由界面调用）：输出实时推给界面，可以中途终止
@@ -449,15 +465,18 @@ function killTree(proc) {
   else proc.kill('SIGTERM');
 }
 
-function execCommand(execId, command, { cwd, timeout = 180, stdin } = {}) {
+function execCommand(sender, execId, command, { cwd, timeout = 180, stdin } = {}) {
   return new Promise((resolve) => {
     const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1', FORCE_COLOR: '0' };
     delete env.ELECTRON_RUN_AS_NODE;
     const win = process.platform === 'win32';
-    // PowerShell 默认按系统代码页输出，先切到 UTF-8，避免中文乱码
-    const args = win ? ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; ${command}`] : ['-lc', command];
+    // PowerShell 默认按系统代码页输出，先切到 UTF-8，避免中文乱码；
+    // -Command 会把程序的非零退出码都变成 1，末尾补一句把真实的退出码带出来
+    const args = win ? ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; ${command}\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }`] : ['-lc', command];
     const proc = spawn(win ? 'powershell.exe' : '/bin/bash', args, { cwd, env, windowsHide: true });
+    proc.owner = sender.id;
     running.set(execId, proc);
+    const send = emitter(sender);
     let out = '';
     let timedOut = false;
     const onData = (d) => {
@@ -495,16 +514,11 @@ function register(ipc) {
     return config();
   });
   ipc.handle('ai:test', () => testConnection());
-  ipc.handle('ai:send', (_e, sessionId, text, ctx) => runTurn(sessionId, text, ctx || {}));
+  ipc.handle('ai:send', (e, sessionId, text, ctx) => runTurn(e.sender, sessionId, text, ctx || {}));
   ipc.handle('ai:stop', (_e, sessionId) => stop(sessionId));
-  ipc.handle('ai:reset', (_e, sessionId) => {
-    stop(sessionId);
-    const s = sessions.get(sessionId);
-    if (s) subscription.close(s);
-    sessions.delete(sessionId);
-  });
+  ipc.handle('ai:reset', (_e, sessionId) => reset(sessionId));
   app.on('will-quit', () => subscription.closeAll(sessions));
-  ipc.handle('ai:exec', (_e, execId, command, opts) => execCommand(execId, command, opts || {}));
+  ipc.handle('ai:exec', (e, execId, command, opts) => execCommand(e.sender, execId, command, opts || {}));
   ipc.handle('ai:exec-kill', (_e, execId) => {
     const proc = running.get(execId);
     if (proc) {
@@ -520,4 +534,4 @@ function register(ipc) {
   });
 }
 
-module.exports = { register, setSender, DEFAULT_MODEL };
+module.exports = { register, disposeFor, DEFAULT_MODEL };

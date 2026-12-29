@@ -37,24 +37,27 @@ const rel = (p) => (ctx.root ? path.relative(ctx.root, p).replace(/\\/g, '/') : 
 // 优先返回编辑器里的内容（可能有未保存的修改）
 async function currentText(abs) {
   const d = editors.getDoc(abs);
-  if (d && !d.model.isDisposed()) return { text: d.model.getValue(), exists: true };
+  if (d && !d.model.isDisposed()) return { text: d.model.getValue(), exists: true, encoding: d.encoding };
   const st = await window.ide.fs.stat(abs);
   if (!st) return { text: '', exists: false };
   if (st.isDir) throw new Error('这是一个文件夹');
   const info = await window.ide.fs.readFile(abs);
   if (info.kind !== 'text') throw new Error(info.kind === 'image' ? '这是图片文件' : '这是二进制文件或文件过大，无法读取');
-  return { text: info.content, exists: true };
+  return { text: info.content, exists: true, encoding: info.encoding, mtime: info.mtime };
 }
 
 // 写入：文件已在编辑器打开则改编辑器模型（可撤销）并保存，否则直接写盘
-async function applyContent(abs, text) {
+async function applyContent(abs, text, { encoding, mtime } = {}) {
   const d = editors.getDoc(abs);
   if (d && !d.model.isDisposed()) {
     d.model.pushEditOperations([], [{ range: d.model.getFullModelRange(), text }], () => null);
-    await editors.saveDoc(d);
-  } else {
-    await window.ide.fs.writeFile(abs, text);
+    if (!(await editors.saveDoc(d))) throw new Error('修改已放进编辑器，但没有保存到磁盘（文件被其他程序改过，或编码不支持）');
+    return;
   }
+  // 沿用文件原来的编码；等待确认期间文件被别的程序改过时不覆盖
+  const r = await window.ide.fs.writeFile(abs, text, encoding, { expectMtime: mtime });
+  if (r.conflict) throw new Error('文件刚刚被其他程序修改过，请重新 read_file 后再改');
+  if (r.unencodable) await window.ide.fs.writeFile(abs, text, 'utf8');
 }
 
 function diagnosticsText(target) {
@@ -83,7 +86,7 @@ async function runAndCapture(command, cwd, timeout, ui, stdin) {
 function defaultProjectsDir() {
   if (ctx.settings.aiProjectsDir) return ctx.settings.aiProjectsDir;
   if (ctx.root) return path.dirname(ctx.root);
-  return path.join(ctx.info.home, 'Documents', 'LumenProjects');
+  return path.join(ctx.info.home, 'Documents', 'TuringProjects');
 }
 
 const tools = {
@@ -152,7 +155,7 @@ const tools = {
 
   async search_text({ query, is_regex, include }) {
     needRoot();
-    const r = await window.ide.search.find(ctx.root, { query, isRegex: !!is_regex, matchCase: false, wholeWord: false, include: include || '', exclude: '', maxResults: 300 });
+    const r = await window.ide.search.find(ctx.root, { query, isRegex: !!is_regex, matchCase: false, wholeWord: false, include: include || '', exclude: '', maxResults: 300, scope: 'ai' });
     if (r.error) throw new Error(r.error);
     if (!r.total) return '没有找到匹配项';
     const out = [];
@@ -162,7 +165,8 @@ const tools = {
 
   async edit_file({ path: p, old_text, new_text, replace_all }, ui) {
     const abs = resolve(p);
-    const { text, exists } = await currentText(abs);
+    const cur = await currentText(abs);
+    const { text, exists } = cur;
     if (!exists) throw new Error(`文件不存在：${p}。新建文件请用 write_file`);
     if (!old_text) throw new Error('old_text 不能为空');
     // 文件可能是 CRLF，模型给的一般是 LF：两种都试
@@ -178,16 +182,17 @@ const tools = {
     const next = replace_all ? text.split(oldT).join(newT) : text.replace(oldT, () => newT);
     const ok = await ui.approve({ kind: 'edit', path: abs, original: text, modified: next });
     if (!ok) return { content: '用户拒绝了这次修改', isError: true };
-    await applyContent(abs, next);
+    await applyContent(abs, next, cur);
     return `已修改 ${rel(abs)}（替换 ${replace_all ? count : 1} 处）`;
   },
 
   async write_file({ path: p, content }, ui) {
     const abs = resolve(p);
-    const { text, exists } = await currentText(abs).catch(() => ({ text: '', exists: false }));
+    const cur = await currentText(abs).catch(() => ({ text: '', exists: false }));
+    const { text, exists } = cur;
     const ok = await ui.approve({ kind: exists ? 'edit' : 'create', path: abs, original: text, modified: content });
     if (!ok) return { content: '用户拒绝了这次修改', isError: true };
-    await applyContent(abs, content);
+    await applyContent(abs, content, cur);
     return `${exists ? '已覆盖' : '已创建'} ${rel(abs)}（${content.split('\n').length} 行）`;
   },
 
